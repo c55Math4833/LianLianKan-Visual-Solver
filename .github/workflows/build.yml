@@ -40,6 +40,8 @@ jobs:
           New-Item -ItemType Directory -Path "bundle-gui" -Force | Out-Null
           Copy-Item "target/x86_64-pc-windows-msvc/release/LianLianKan.exe" -Destination "bundle-gui/"
           Copy-Item "README.md" -Destination "bundle-gui/"
+          Copy-Item "LICENSE" -Destination "bundle-gui/"
+          Copy-Item "THIRD-PARTY-LICENSES.txt" -Destination "bundle-gui/"
           Get-ChildItem -Path "bundle-gui" -Recurse
 
       - name: Compress Release Archive

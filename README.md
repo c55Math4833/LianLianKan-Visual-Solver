@@ -92,3 +92,9 @@ cargo run --release -p lianliankan-gui
 # 僅編譯獨立 Release 執行檔（產出位於 target/release/LianLianKan.exe）
 cargo build --release -p lianliankan-gui
 ```
+
+---
+
+## 授權條款 (License)
+
+本專案採用 [Apache License 2.0](LICENSE) 授權。
