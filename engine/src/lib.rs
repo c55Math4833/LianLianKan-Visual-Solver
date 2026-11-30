@@ -3,6 +3,7 @@ pub mod capture;
 pub mod controller;
 pub mod matcher;
 pub mod profile;
+pub mod runner;
 pub mod solver;
 
 pub use board::{Board, Point, EMPTY, OBSTACLE, UNKNOWN};

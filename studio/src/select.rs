@@ -17,6 +17,60 @@ pub struct Placement {
     pub borderless: bool,
 }
 
+fn draw_rect(buf: &mut [u32], w: usize, h: usize, r: R, grid: Option<(usize, usize)>) {
+    let (x0, x1) = (r.0.clamp(0, w as i32 - 1), r.2.clamp(0, w as i32 - 1));
+    let (y0, y1) = (r.1.clamp(0, h as i32 - 1), r.3.clamp(0, h as i32 - 1));
+    let mut put = |x: i32, y: i32, c: u32| {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            buf[y as usize * w + x as usize] = c;
+        }
+    };
+    // Optional rows x cols grid lines inside the selection box (for precise re-aim alignment)
+    if let Some((rows, cols)) = grid {
+        if rows > 1 && cols > 1 && x1 > x0 + 4 && y1 > y0 + 4 {
+            let rw = (x1 - x0) as f64;
+            let rh = (y1 - y0) as f64;
+            for c in 1..cols {
+                let gx = x0 + (rw * c as f64 / cols as f64).round() as i32;
+                for y in (y0 + 2)..(y1 - 1) {
+                    if y % 2 == 0 {
+                        put(gx, y, 0x00E5FF);
+                    }
+                }
+            }
+            for row in 1..rows {
+                let gy = y0 + (rh * row as f64 / rows as f64).round() as i32;
+                for x in (x0 + 2)..(x1 - 1) {
+                    if x % 2 == 0 {
+                        put(x, gy, 0x00E5FF);
+                    }
+                }
+            }
+        }
+    }
+    for t in 0..2 {
+        let col = if t == 0 { 0xFF2020 } else { 0xFFF000 };
+        for x in x0..=x1 {
+            put(x, y0 + t, col);
+            put(x, y1 - t, col);
+        }
+        for y in y0..=y1 {
+            put(x0 + t, y, col);
+            put(x1 - t, y, col);
+        }
+    }
+    // 8 resize handles
+    let (mx, my) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    for &(hx, hy) in &[(x0, y0), (mx, y0), (x1, y0), (x0, my), (x1, my), (x0, y1), (mx, y1), (x1, y1)] {
+        for dy in -3i32..=3 {
+            for dx in -3i32..=3 {
+                let edge = dx.abs() == 3 || dy.abs() == 3;
+                put(hx + dx, hy + dy, if edge { 0x000000 } else { 0xFFFFFF });
+            }
+        }
+    }
+}
+
 fn to_u32(img: &Image) -> Vec<u32> {
     img.data
         .chunks_exact(3)
@@ -77,40 +131,19 @@ fn apply_drag(d: Drag, p: (i32, i32), w: i32, h: i32) -> R {
     }
 }
 
-fn draw_rect(buf: &mut [u32], w: usize, h: usize, r: R) {
-    let (x0, x1) = (r.0.clamp(0, w as i32 - 1), r.2.clamp(0, w as i32 - 1));
-    let (y0, y1) = (r.1.clamp(0, h as i32 - 1), r.3.clamp(0, h as i32 - 1));
-    let mut put = |x: i32, y: i32, c: u32| {
-        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-            buf[y as usize * w + x as usize] = c;
-        }
-    };
-    for t in 0..2 {
-        let col = if t == 0 { 0xFF2020 } else { 0xFFF000 };
-        for x in x0..=x1 {
-            put(x, y0 + t, col);
-            put(x, y1 - t, col);
-        }
-        for y in y0..=y1 {
-            put(x0 + t, y, col);
-            put(x1 - t, y, col);
-        }
-    }
-    // 8 resize handles
-    let (mx, my) = ((x0 + x1) / 2, (y0 + y1) / 2);
-    for &(hx, hy) in &[(x0, y0), (mx, y0), (x1, y0), (x0, my), (x1, my), (x0, y1), (mx, y1), (x1, y1)] {
-        for dy in -3i32..=3 {
-            for dx in -3i32..=3 {
-                let edge = dx.abs() == 3 || dy.abs() == 3;
-                put(hx + dx, hy + dy, if edge { 0x000000 } else { 0xFFFFFF });
-            }
-        }
-    }
-}
-
 /// Let the user select a rectangle on `img`. `place.size` is the window size; the image is
 /// scaled to it (1:1 for a full-monitor capture, shrunk for a big image file).
 pub fn select_roi(img: &Image, title: &str, place: &Placement, initial: Option<Roi>) -> Result<Option<Roi>> {
+    select_roi_with_grid(img, title, place, initial, None)
+}
+
+pub fn select_roi_with_grid(
+    img: &Image,
+    title: &str,
+    place: &Placement,
+    initial: Option<Roi>,
+    grid: Option<(usize, usize)>,
+) -> Result<Option<Roi>> {
     let (ww, wh) = place.size;
     let shown = if (img.w, img.h) == (ww, wh) { img.clone() } else { resize(img, ww, wh) };
     let base = to_u32(&shown);
@@ -130,7 +163,37 @@ pub fn select_roi(img: &Image, title: &str, place: &Placement, initial: Option<R
         },
     )
     .context("cannot open the selection window")?;
-    if let Some((x, y)) = place.at {
+
+    if place.borderless {
+        #[cfg(windows)]
+        if let Some((x, y)) = place.at {
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+                HWND_TOPMOST, SWP_FRAMECHANGED, SWP_SHOWWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                WS_VISIBLE,
+            };
+            unsafe {
+                let hwnd = HWND(window.get_window_handle() as *mut _);
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, WS_EX_TOPMOST.0 as isize);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    x as i32,
+                    y as i32,
+                    ww as i32,
+                    wh as i32,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        #[cfg(not(windows))]
+        if let Some((x, y)) = place.at {
+            window.set_position(x, y);
+        }
+    } else if let Some((x, y)) = place.at {
         window.set_position(x, y);
     }
     window.set_target_fps(60);
@@ -151,7 +214,7 @@ pub fn select_roi(img: &Image, title: &str, place: &Placement, initial: Option<R
     let mut was_down = false;
 
     if let Some(r) = sel {
-        draw_rect(&mut buf, ww, wh, r);
+        draw_rect(&mut buf, ww, wh, r, grid);
     }
     window.update_with_buffer(&buf, ww, wh)?;
 
@@ -160,9 +223,35 @@ pub fn select_roi(img: &Image, title: &str, place: &Placement, initial: Option<R
             return Ok(None);
         }
         let mut dirty = false;
-        if let Some((mx, my)) = window.get_mouse_pos(MouseMode::Clamp) {
+        let mouse_pos: Option<(i32, i32)> = {
+            #[cfg(windows)]
+            if place.borderless {
+                if let Some((ox, oy)) = place.at {
+                    use windows::Win32::Foundation::POINT;
+                    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+                    let mut pt = POINT::default();
+                    let ok = unsafe { GetCursorPos(&mut pt) }.is_ok();
+                    if ok {
+                        Some((
+                            (pt.x - ox as i32).clamp(0, wi - 1),
+                            (pt.y - oy as i32).clamp(0, hi - 1),
+                        ))
+                    } else {
+                        window.get_mouse_pos(MouseMode::Clamp).map(|(mx, my)| (mx as i32, my as i32))
+                    }
+                } else {
+                    window.get_mouse_pos(MouseMode::Clamp).map(|(mx, my)| (mx as i32, my as i32))
+                }
+            } else {
+                window.get_mouse_pos(MouseMode::Clamp).map(|(mx, my)| (mx as i32, my as i32))
+            }
+            #[cfg(not(windows))]
+            {
+                window.get_mouse_pos(MouseMode::Clamp).map(|(mx, my)| (mx as i32, my as i32))
+            }
+        };
+        if let Some(p) = mouse_pos {
             let down = window.get_mouse_down(MouseButton::Left);
-            let p = (mx as i32, my as i32);
             if down && !was_down {
                 drag = Some(sel.and_then(|r| hit_test(r, p)).unwrap_or(Drag::New(p)));
                 if matches!(drag, Some(Drag::New(_))) {
@@ -218,7 +307,7 @@ pub fn select_roi(img: &Image, title: &str, place: &Placement, initial: Option<R
         if dirty {
             buf.copy_from_slice(&base);
             if let Some(r) = sel {
-                draw_rect(&mut buf, ww, wh, r);
+                draw_rect(&mut buf, ww, wh, r, grid);
             }
             window.update_with_buffer(&buf, ww, wh)?;
         } else {

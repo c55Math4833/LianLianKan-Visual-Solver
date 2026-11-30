@@ -29,15 +29,15 @@ pub struct Summary {
 pub struct LibEntry {
     pub id: i64,
     pub kind: String, // "matchable" | "obstacle"
-    images: Vec<Image>,
-    prepared: Vec<Prepared>,
-    paths: Vec<PathBuf>,
-    file: String,
+    pub images: Vec<Image>,
+    pub prepared: Vec<Prepared>,
+    pub paths: Vec<PathBuf>,
+    pub file: String,
 }
 
 /// Templates are stored at 45x45 while cells are e.g. 29x29: bring both to a common size
 /// first, otherwise the cropped cores shift by a pixel and small icons stop correlating.
-fn prep(img: &Image) -> Prepared {
+pub fn prep(img: &Image) -> Prepared {
     prepare(&resize_area(img, 40, 40))
 }
 
@@ -348,7 +348,7 @@ fn roi_fits(screen: &Image, r: Roi) -> bool {
 /// candidate, so scores stay comparable) - enough to rank candidates, ~4x cheaper.
 const SAMPLE_CELLS: usize = 30;
 
-fn frame_score(screen: &Image, roi: Roi, rows: usize, cols: usize, library: &[LibEntry], sample: bool) -> f64 {
+pub fn frame_score(screen: &Image, roi: Roi, rows: usize, cols: usize, library: &[LibEntry], sample: bool) -> f64 {
     if !roi_fits(screen, roi) {
         return f64::NEG_INFINITY;
     }
