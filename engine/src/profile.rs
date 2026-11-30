@@ -27,6 +27,10 @@ pub struct MatcherProfile {
     pub empty_variance_threshold: f32,
     #[serde(default = "default_template_dir")]
     pub template_dir: String,
+    #[serde(default = "default_auto_adapt")]
+    pub auto_adapt: bool,
+    #[serde(default = "default_max_samples_per_class")]
+    pub max_samples_per_class: usize,
 }
 
 fn default_threshold() -> f32 {
@@ -37,6 +41,12 @@ fn default_empty_variance() -> f32 {
 }
 fn default_template_dir() -> String {
     "templates".to_string()
+}
+fn default_auto_adapt() -> bool {
+    true
+}
+fn default_max_samples_per_class() -> usize {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +150,8 @@ impl Default for MatcherProfile {
             threshold: default_threshold(),
             empty_variance_threshold: default_empty_variance(),
             template_dir: default_template_dir(),
+            auto_adapt: default_auto_adapt(),
+            max_samples_per_class: default_max_samples_per_class(),
         }
     }
 }

@@ -42,6 +42,8 @@ pub struct EditorTemplate {
     pub is_obstacle: bool,
     pub merged_into: Option<i64>,
     pub is_new: bool,
+    /// Online-adapted environment sample files (`*_adapt_*.png`) preserved across GUI saves.
+    pub extra_adapted_files: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -300,24 +302,20 @@ pub fn analyze_board_and_save(
     std::fs::create_dir_all(templates_dir)?;
     let norm = |p: PathBuf| p.to_string_lossy().replace('\\', "/");
 
-    let sample_of = |kind: CellKind, gray: u8| -> Image {
-        match cells.iter().find(|c| c.kind == kind) {
-            Some(c) => resize(&c.image, 45, 45),
-            None => Image { w: 45, h: 45, data: vec![gray; 45 * 45 * 3] },
-        }
-    };
-    let empty_sample = sample_of(CellKind::Empty, 180);
-    let obstacle_sample = sample_of(CellKind::Obstacle, 120);
-
-    let empty_file = norm(templates_dir.join("empty.png"));
-    let obstacle_file = norm(templates_dir.join("obstacle.png"));
-    save_png(Path::new(&empty_file), &empty_sample)?;
-    save_png(Path::new(&obstacle_file), &obstacle_sample)?;
-
-    let mut tile_mapping = vec![
-        json!({"id": 0, "type": "empty", "file": empty_file}),
-        json!({"id": -1, "type": "obstacle", "file": obstacle_file}),
-    ];
+    let mut tile_mapping = Vec::new();
+    if let Some(c) = cells.iter().find(|c| c.kind == CellKind::Empty) {
+        let empty_sample = resize(&c.image, 45, 45);
+        let empty_file = norm(templates_dir.join("empty.png"));
+        save_png(Path::new(&empty_file), &empty_sample)?;
+        tile_mapping.push(json!({"id": 0, "type": "empty", "file": empty_file}));
+    }
+    let obstacle_sample = cells.iter().find(|c| c.kind == CellKind::Obstacle).map(|c| {
+        let img = resize(&c.image, 45, 45);
+        let obstacle_file = norm(templates_dir.join("obstacle.png"));
+        let _ = save_png(Path::new(&obstacle_file), &img);
+        tile_mapping.push(json!({"id": -1, "type": "obstacle", "file": obstacle_file}));
+        img
+    });
     let mut templates = Vec::new();
     for cl in &clusters {
         let img = resize(tile_images[cl.medoid], 45, 45);
@@ -331,6 +329,7 @@ pub fn analyze_board_and_save(
             is_obstacle: false,
             merged_into: None,
             is_new: false,
+            extra_adapted_files: Vec::new(),
         });
     }
 
@@ -348,7 +347,9 @@ pub fn analyze_board_and_save(
         "matcher": {
             "threshold": 0.75,
             "empty_variance_threshold": 15.0,
-            "template_dir": relative_template_dir(templates_dir, profile_path)
+            "template_dir": relative_template_dir(templates_dir, profile_path),
+            "auto_adapt": true,
+            "max_samples_per_class": 3
         },
         "rules": {"allow_outer_path": true, "ignore_obstacles_when_stuck": true},
         "timing": {"click_interval_ms": 35, "animation_delay_ms": 160, "verify_timeout_ms": 600},
@@ -364,7 +365,7 @@ pub fn analyze_board_and_save(
         cells,
         board_image: Some(board.clone()),
         templates,
-        generic_obstacle: Some(obstacle_sample),
+        generic_obstacle: obstacle_sample,
         profile_json,
     })
 }
@@ -423,10 +424,19 @@ pub fn load_profile_for_editor(profile_path: &Path, templates_dir: &Path) -> Res
             group.extend(arr.iter().filter_map(|v| v.as_i64()));
         }
         group.sort_unstable();
-        let files: Vec<String> = item["files"]
+        let all_files: Vec<String> = item["files"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let adapted_files: Vec<String> = all_files
+            .iter()
+            .filter(|f| f.contains("_adapt_"))
+            .cloned()
+            .collect();
+        let files: Vec<String> = all_files
+            .into_iter()
+            .filter(|f| !f.contains("_adapt_"))
+            .collect();
         let aligned = files.len() == group.len();
         let mut spare = files.iter().filter(|f| **f != primary);
 
@@ -449,6 +459,7 @@ pub fn load_profile_for_editor(profile_path: &Path, templates_dir: &Path) -> Res
                 is_obstacle: kind == "obstacle",
                 merged_into: if gid != id { Some(id) } else { None },
                 is_new: false,
+                extra_adapted_files: if gid == id { adapted_files.clone() } else { Vec::new() },
             });
         }
     }
@@ -839,7 +850,14 @@ pub fn save_editor_state(
         members.sort_by_key(|t| t.id);
         let root_tpl = members.iter().find(|t| t.id == root_id).copied().unwrap_or(members[0]);
         let kind = if root_tpl.is_obstacle { "obstacle" } else { "matchable" };
-        let files: Vec<String> = members.iter().map(|t| t.file.clone()).collect();
+        let mut files: Vec<String> = members.iter().map(|t| t.file.clone()).collect();
+        for m in &members {
+            for af in &m.extra_adapted_files {
+                if !files.contains(af) {
+                    files.push(af.clone());
+                }
+            }
+        }
         let merged_from: Vec<i64> = members.iter().filter(|t| t.id != root_id).map(|t| t.id).collect();
         let mut obj = json!({
             "id": root_id,
@@ -848,6 +866,8 @@ pub fn save_editor_state(
         });
         if files.len() > 1 {
             obj["files"] = json!(files);
+        }
+        if !merged_from.is_empty() {
             obj["merged_from"] = json!(merged_from);
         }
         new_mapping.push(obj);

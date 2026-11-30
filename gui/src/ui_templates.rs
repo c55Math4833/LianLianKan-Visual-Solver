@@ -208,6 +208,9 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
                 if !removed.is_new && !removed.file.is_empty() {
                     app.pending_deleted_files.push(removed.file.clone());
                 }
+                for af in &removed.extra_adapted_files {
+                    app.pending_deleted_files.push(af.clone());
+                }
             }
             data.templates.retain(|t| t.id != id);
             for t in &mut data.templates {

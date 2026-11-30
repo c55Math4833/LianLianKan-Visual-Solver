@@ -102,6 +102,44 @@ pub fn show(app: &mut LianLianKanApp, ui: &mut egui::Ui) {
                         }
                         ui.label(RichText::new("預設 15.0；低於此標準差的格子視為空格").small().color(Color32::GRAY));
                         ui.end_row();
+
+                        let mut auto_adapt = data.profile_json["matcher"]["auto_adapt"]
+                            .as_bool()
+                            .unwrap_or(true);
+                        ui.label("執行期動態模板改進:");
+                        if ui.checkbox(&mut auto_adapt, "啟用 (auto_adapt)").changed() {
+                            data.profile_json["matcher"]["auto_adapt"] = json!(auto_adapt);
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new("消除成功且通過雙幀靜止檢查後，自動補齊／微調環境樣本；失敗過多的適應樣本會自動剔除")
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                        ui.end_row();
+
+                        let mut max_samples = data.profile_json["matcher"]["max_samples_per_class"]
+                            .as_u64()
+                            .unwrap_or(3)
+                            .clamp(1, 5);
+                        ui.label("每類最大樣本數:");
+                        if ui
+                            .add_enabled(
+                                auto_adapt,
+                                egui::DragValue::new(&mut max_samples).range(1..=5),
+                            )
+                            .changed()
+                        {
+                            data.profile_json["matcher"]["max_samples_per_class"] =
+                                json!(max_samples);
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new("預設 3 張（範圍 1～5；含 1 張原始錨點＋最多 2～4 張動態適應樣本）")
+                                .small()
+                                .color(Color32::GRAY),
+                        );
+                        ui.end_row();
                     });
             });
 
@@ -205,6 +243,8 @@ pub fn show(app: &mut LianLianKanApp, ui: &mut egui::Ui) {
             if ui.button("↺ 恢復引擎預設值").clicked() {
                 data.profile_json["matcher"]["threshold"] = json!(0.75);
                 data.profile_json["matcher"]["empty_variance_threshold"] = json!(15.0);
+                data.profile_json["matcher"]["auto_adapt"] = json!(true);
+                data.profile_json["matcher"]["max_samples_per_class"] = json!(3);
                 data.profile_json["timing"]["click_interval_ms"] = json!(35);
                 data.profile_json["timing"]["animation_delay_ms"] = json!(160);
                 data.profile_json["timing"]["verify_timeout_ms"] = json!(600);

@@ -116,6 +116,7 @@ fn create_sample_profile_if_missing(path: &Path) -> Result<()> {
                 threshold: 0.75,
                 empty_variance_threshold: 15.0,
                 template_dir: "templates".to_string(),
+                ..Default::default()
             },
             timing: engine::profile::TimingConfig {
                 click_interval_ms: 30,

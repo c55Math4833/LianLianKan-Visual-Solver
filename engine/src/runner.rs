@@ -210,26 +210,42 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
         .with_context(|| format!("無法讀取設定檔 {:?}", opts.profile_path))?;
 
     let mut log_fn = |s: String| send_log(s);
-    let matcher = load_matcher_for_profile(
+    let mut matcher = load_matcher_for_profile(
         &profile,
         &opts.profile_path,
         opts.templates_dir.as_deref(),
         &mut log_fn,
     )?;
 
+    let resolved_templates_dir = opts.templates_dir.clone().unwrap_or_else(|| {
+        let pdir = opts
+            .profile_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let cand = pdir.join(&profile.matcher.template_dir);
+        if cand.is_dir() { cand } else { PathBuf::from(&profile.matcher.template_dir) }
+    });
+
     let solver = Solver::with_config(SolverConfig {
         allow_outer_path: profile.rules.allow_outer_path,
         ..Default::default()
     });
     send_log(format!(
-        "[Engine] 棋盤 {}x{}，ROI: ({}, {}, {}x{})，外圍路徑: {}",
+        "[Engine] 棋盤 {}x{}，ROI: ({}, {}, {}x{})，外圍路徑: {}，動態改進模板: {}",
         profile.board.rows,
         profile.board.cols,
         profile.board.roi.x,
         profile.board.roi.y,
         profile.board.roi.width,
         profile.board.roi.height,
-        if profile.rules.allow_outer_path { "允許" } else { "禁止" }
+        if profile.rules.allow_outer_path { "允許" } else { "禁止" },
+        if profile.matcher.auto_adapt {
+            format!("開啟（每類上限 {} 張）", profile.matcher.max_samples_per_class.clamp(1, 5))
+        } else {
+            "關閉".into()
+        }
     ));
     if opts.dry_run {
         send_log("[Engine] Dry-Run 模擬模式（不會注入滑鼠點擊）".into());
@@ -275,6 +291,7 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
     let mut last_unknown_report: Vec<Point> = Vec::new();
     let mut last_move: Option<(Point, Point, i32)> = None;
     let mut was_paused = false;
+    let mut prev_roi_img: Option<image::RgbaImage> = None;
 
     loop {
         if ctrl.stop.load(Ordering::Relaxed) || check_key_pressed(VK_ESCAPE) {
@@ -404,15 +421,51 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
             }
         }
 
+        // Pre-click recheck + Gate 1 (pre-click snapshot) & Gate 2 (double-frame stability check)
+        let mut pre_click_pair: Option<(image::RgbaImage, image::RgbaImage, bool)> = None;
+        let mut matched_tpl_indices: [Option<usize>; 2] = [None, None];
         if let (Some(m), false) = (&best_match, opts.dry_run) {
             let mut still_valid = true;
-            for p in [m.p1, m.p2] {
-                let (x, y, w, h) = Controller::calculate_cell_rect(&profile, p);
+            let mut crops: Vec<image::RgbaImage> = Vec::with_capacity(2);
+            let mut both_static = true;
+            for (k, p) in [m.p1, m.p2].iter().enumerate() {
+                let (x, y, w, h) = Controller::calculate_cell_rect(&profile, *p);
                 match capturer.capture_roi(x, y, w, h) {
                     Ok(img) => {
-                        let (id, _) = matcher.match_cell(&image::DynamicImage::ImageRgba8(img));
+                        let (id, _, tpl_idx) =
+                            matcher.match_cell_detailed(&image::DynamicImage::ImageRgba8(img.clone()));
                         if id != m.tile_id {
                             still_valid = false;
+                        } else {
+                            matched_tpl_indices[k] = tpl_idx;
+                            // Gate 2: compare against the earlier board scan crop (and previous frame if available)
+                            if let Some(scan_crop) = Matcher::crop_board_cell(
+                                &roi_img,
+                                profile.board.rows,
+                                profile.board.cols,
+                                p.row as usize,
+                                p.col as usize,
+                            ) {
+                                if matcher.cell_mean_abs_diff(&scan_crop, &img) >= 3.0 {
+                                    both_static = false;
+                                }
+                                if let Some(prev) = &prev_roi_img {
+                                    if let Some(prev_crop) = Matcher::crop_board_cell(
+                                        prev,
+                                        profile.board.rows,
+                                        profile.board.cols,
+                                        p.row as usize,
+                                        p.col as usize,
+                                    ) {
+                                        if matcher.cell_mean_abs_diff(&scan_crop, &prev_crop) >= 3.0 {
+                                            both_static = false;
+                                        }
+                                    }
+                                }
+                            } else {
+                                both_static = false;
+                            }
+                            crops.push(img);
                         }
                     }
                     Err(_) => still_valid = false,
@@ -424,10 +477,16 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                     m.p1, m.p2, m.tile_id
                 ));
                 failed_pairs.insert((m.p1, m.p2));
+                prev_roi_img = Some(roi_img);
                 sleep(Duration::from_millis(60));
                 continue;
             }
+            if crops.len() == 2 {
+                pre_click_pair = Some((crops[0].clone(), crops[1].clone(), both_static));
+            }
         }
+
+        prev_roi_img = Some(roi_img);
 
         match best_match {
             Some(m) => {
@@ -452,6 +511,20 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                     ) {
                         Ok(true) => {
                             total_moves += 1;
+                            if profile.matcher.auto_adapt {
+                                if let Some((c1, c2, true)) = &pre_click_pair {
+                                    if let Some(msg) = matcher.record_match_success(
+                                        m.tile_id,
+                                        c1,
+                                        c2,
+                                        profile.matcher.max_samples_per_class,
+                                        &opts.profile_path,
+                                        &resolved_templates_dir,
+                                    ) {
+                                        send_log(msg);
+                                    }
+                                }
+                            }
                         }
                         Ok(false) => {
                             send_log(format!(
@@ -459,6 +532,24 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                                 m.p1, m.p2
                             ));
                             failed_pairs.insert((m.p1, m.p2));
+                            if profile.matcher.auto_adapt {
+                                // Track failures on adapted templates (reverse index order if pruning)
+                                let mut idxs: Vec<usize> = matched_tpl_indices
+                                    .into_iter()
+                                    .flatten()
+                                    .collect();
+                                idxs.sort_unstable();
+                                idxs.dedup();
+                                for ti in idxs.into_iter().rev() {
+                                    if let Some(msg) = matcher.record_match_failure(
+                                        m.tile_id,
+                                        Some(ti),
+                                        &opts.profile_path,
+                                    ) {
+                                        send_log(msg);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             send_log(format!("[點擊錯誤] {:?}", e));

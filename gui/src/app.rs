@@ -626,6 +626,7 @@ impl LianLianKanApp {
             is_obstacle: as_obstacle,
             merged_into: None,
             is_new: true,
+            extra_adapted_files: Vec::new(),
         });
         for &(r, c) in &self.selected_cells {
             if let Some(cell) = data.cells.get_mut(r * data.cols + c) {
@@ -671,6 +672,7 @@ impl LianLianKanApp {
             is_obstacle: as_obstacle,
             merged_into: None,
             is_new: true,
+            extra_adapted_files: Vec::new(),
         });
         self.dirty = true;
         self.set_status(

@@ -297,7 +297,9 @@ pub fn cluster_tiles(images: &[&Image]) -> (Vec<Cluster>, bool) {
             uniq.dedup();
             let cnt = |l: usize| labels.iter().filter(|&&x| x == l).count();
             let odd: Vec<usize> = uniq.iter().cloned().filter(|&l| cnt(l) % 2 != 0).collect();
-            if odd.is_empty() {
+            // Cannot eliminate a single odd cluster by merging it into an even cluster
+            // (odd + even = odd -> would collapse the entire board into 1 giant cluster!).
+            if odd.len() < 2 {
                 break;
             }
             // Strategy 1: merge two odd clusters
@@ -313,7 +315,7 @@ pub fn cluster_tiles(images: &[&Image]) -> (Vec<Cluster>, bool) {
                 }
             }
             if let Some((l1, l2)) = best_pair {
-                if best_sim >= 0.35 {
+                if best_sim >= 0.45 {
                     for l in labels.iter_mut() {
                         if *l == l2 {
                             *l = l1;
@@ -322,7 +324,7 @@ pub fn cluster_tiles(images: &[&Image]) -> (Vec<Cluster>, bool) {
                     continue;
                 }
             }
-            // Strategy 2: merge the smallest odd cluster into its most similar neighbour
+            // Strategy 2: merge the smallest odd cluster into its most similar neighbour (only if genuinely similar)
             let l_odd = *odd.iter().min_by_key(|&&l| cnt(l)).unwrap();
             let m_odd = medoid_of(&labels, l_odd).unwrap();
             let mut target: Option<usize> = None;
@@ -338,14 +340,14 @@ pub fn cluster_tiles(images: &[&Image]) -> (Vec<Cluster>, bool) {
                 }
             }
             match target {
-                Some(t) => {
+                Some(t) if bs >= 0.45 => {
                     for l in labels.iter_mut() {
                         if *l == l_odd {
                             *l = t;
                         }
                     }
                 }
-                None => break,
+                _ => break,
             }
         }
         let mut uniq: Vec<usize> = labels.clone();
