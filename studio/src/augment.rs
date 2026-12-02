@@ -363,6 +363,53 @@ pub fn frame_score(screen: &Image, roi: Roi, rows: usize, cols: usize, library: 
         .sum()
 }
 
+/// Dimension-independent quality score of `(roi, rows, cols)` against the modelled template library.
+/// Unlike `frame_score` (which sums over cells and therefore favours larger `rows*cols`), this
+/// averages per non-flat cell so different `(rows, cols)` hypotheses can be compared fairly.
+/// Returns `(quality, non_flat_cells, matched_cells)`.
+#[allow(dead_code)]
+pub fn frame_grid_quality(
+    screen: &Image,
+    roi: Roi,
+    rows: usize,
+    cols: usize,
+    library: &[LibEntry],
+    sample: bool,
+) -> (f64, usize, usize) {
+    if !roi_fits(screen, roi) || rows == 0 || cols == 0 || library.is_empty() {
+        return (f64::NEG_INFINITY, 0, 0);
+    }
+    let cw = roi.w as f64 / cols as f64;
+    let ch = roi.h as f64 / rows as f64;
+    if cw < 12.0 || ch < 12.0 {
+        return (f64::NEG_INFINITY, 0, 0);
+    }
+    let stride = if sample { (rows * cols / SAMPLE_CELLS).max(1) } else { 1 };
+    let mut non_flat = 0usize;
+    let mut matched = 0usize;
+    let mut excess_sum = 0.0f64;
+    for (i, c) in slice_cells(screen, roi, rows, cols).iter().enumerate() {
+        if i % stride != 0 {
+            continue;
+        }
+        if crate::features::cell_metrics(&c.image).1 < 10.0 {
+            continue;
+        }
+        non_flat += 1;
+        let sim = best_match(&c.image, library).1;
+        excess_sum += (sim - 0.5).max(0.0);
+        if sim >= KNOWN_SIM {
+            matched += 1;
+        }
+    }
+    if non_flat == 0 {
+        return (f64::NEG_INFINITY, 0, 0);
+    }
+    let mean_excess = excess_sum / non_flat as f64;
+    let match_rate = matched as f64 / non_flat as f64;
+    (mean_excess + 0.35 * match_rate, non_flat, matched)
+}
+
 fn best_of(screen: &Image, cands: &[Roi], rows: usize, cols: usize, library: &[LibEntry], sample: bool) -> Roi {
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(cands.len().max(1));
     let chunk = cands.len().div_ceil(n.max(1)).max(1);

@@ -42,6 +42,218 @@ fn argmax(v: &[f64]) -> usize {
     best
 }
 
+struct AxisSignals {
+    px: Vec<f64>,
+    py: Vec<f64>,
+    ex: Vec<f64>,
+    ey: Vec<f64>,
+    vx: Vec<f64>,
+    vy: Vec<f64>,
+}
+
+/// Compute horizontal/vertical gradient projections, orientation-agnostic total edge energy,
+/// and per-column/per-row RGB standard deviation (universally low on grid boundaries/gaps
+/// and high through tile centers for square, diamond, circular, and borderless tiles).
+fn compute_axis_signals(img: &Image) -> AxisSignals {
+    let (w, h) = (img.w, img.h);
+    let g = gray(img);
+    let gx = sobel(&g, w, h, true);
+    let gy = sobel(&g, w, h, false);
+
+    let mut px = vec![0.0; w];
+    let mut py = vec![0.0; h];
+    let mut ex = vec![0.0; w];
+    let mut ey = vec![0.0; h];
+
+    let mut col_sum = vec![[0.0f64; 3]; w];
+    let mut col_sq = vec![[0.0f64; 3]; w];
+    let mut row_sum = vec![[0.0f64; 3]; h];
+    let mut row_sq = vec![[0.0f64; 3]; h];
+
+    for y in 0..h {
+        for x in 0..w {
+            let ax = gx[y * w + x].abs();
+            let ay = gy[y * w + x].abs();
+            let mag = (ax * ax + ay * ay).sqrt();
+            px[x] += ax;
+            py[y] += ay;
+            ex[x] += mag;
+            ey[y] += mag;
+
+            let rgb = img.get(x, y);
+            for ch in 0..3 {
+                let v = rgb[ch] as f64;
+                col_sum[x][ch] += v;
+                col_sq[x][ch] += v * v;
+                row_sum[y][ch] += v;
+                row_sq[y][ch] += v * v;
+            }
+        }
+    }
+
+    let hf = h.max(1) as f64;
+    let wf = w.max(1) as f64;
+    px.iter_mut().for_each(|v| *v /= hf);
+    py.iter_mut().for_each(|v| *v /= wf);
+    ex.iter_mut().for_each(|v| *v /= hf);
+    ey.iter_mut().for_each(|v| *v /= wf);
+
+    let vx: Vec<f64> = (0..w)
+        .map(|x| {
+            let mut s = 0.0;
+            for ch in 0..3 {
+                let mean = col_sum[x][ch] / hf;
+                let var = (col_sq[x][ch] / hf - mean * mean).max(0.0);
+                s += var.sqrt();
+            }
+            s / 3.0
+        })
+        .collect();
+    let vy: Vec<f64> = (0..h)
+        .map(|y| {
+            let mut s = 0.0;
+            for ch in 0..3 {
+                let mean = row_sum[y][ch] / wf;
+                let var = (row_sq[y][ch] / wf - mean * mean).max(0.0);
+                s += var.sqrt();
+            }
+            s / 3.0
+        })
+        .collect();
+
+    AxisSignals { px, py, ex, ey, vx, vy }
+}
+
+fn combined_autocorr(grad: &[f64], energy: &[f64], var: &[f64]) -> Vec<f64> {
+    let cg = unbiased_autocorr(grad);
+    let ce = unbiased_autocorr(energy);
+    let cv = unbiased_autocorr(var);
+    (0..cg.len())
+        .map(|i| 0.45 * cg[i] + 0.25 * ce[i] + 0.30 * cv[i])
+        .collect()
+}
+
+fn comb_score_at(c: &[f64], l: f64) -> f64 {
+    let n = c.len();
+    let mut vals = Vec::new();
+    for k in 1..=6 {
+        let pos = pyround(k as f64 * l) as usize;
+        if pos + 1 >= n || k as f64 * l > n as f64 * 0.6 {
+            break;
+        }
+        let lo = pos.saturating_sub(1);
+        vals.push(c[lo..pos + 2].iter().cloned().fold(f64::MIN, f64::max));
+    }
+    if vals.is_empty() { 0.0 } else { vals.iter().sum::<f64>() / vals.len() as f64 }
+}
+
+fn refine_pitch_harmonics(c: &[f64], p0: f64) -> f64 {
+    let n = c.len();
+    let mut pk = p0;
+    let (mut ks, mut ls): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
+    for k in 1..=12usize {
+        if k as f64 * pk >= n as f64 * 0.6 {
+            break;
+        }
+        let half = 1.5 + 0.3 * k as f64;
+        let lo = (pyround(k as f64 * pk - half)).max(1) as usize;
+        let hi = (pyround(k as f64 * pk + half)).min(n as i64 - 2) as usize;
+        if hi <= lo {
+            break;
+        }
+        let j = lo + argmax(&c[lo..=hi]);
+        if j == lo || j == hi || c[j] <= 0.12 {
+            continue;
+        }
+        let d = c[j - 1] - 2.0 * c[j] + c[j + 1];
+        let off = if d < 0.0 { 0.5 * (c[j - 1] - c[j + 1]) / d } else { 0.0 };
+        ks.push(k as f64);
+        ls.push(j as f64 + off);
+        let num: f64 = ks.iter().zip(&ls).map(|(a, b)| a * b).sum();
+        let den: f64 = ks.iter().map(|a| a * a).sum();
+        pk = num / den;
+    }
+    if ks.is_empty() { p0 } else { pk }
+}
+
+fn pitch_candidates_from_autocorr(c: &[f64]) -> Vec<(f64, f64)> {
+    let (min_lag, fallback) = (15usize, 45.0);
+    let n = c.len();
+    let max_lag = 160usize.min(n / 2);
+    if max_lag <= min_lag + 2 {
+        return vec![(fallback, 0.0)];
+    }
+    let cand: Vec<usize> = (min_lag..max_lag)
+        .filter(|&i| c[i] > c[i - 1] && c[i] >= c[i + 1] && c[i] > 0.08)
+        .collect();
+    if cand.is_empty() {
+        return vec![(fallback, 0.0)];
+    }
+    let mut scored: Vec<(usize, f64)> = cand.iter().map(|&i| (i, comb_score_at(c, i as f64))).collect();
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for (lag, sc) in scored.into_iter().take(12) {
+        let p = refine_pitch_harmonics(c, lag as f64);
+        if !out.iter().any(|(ep, _)| (ep - p).abs() < 1.5) {
+            out.push((p, sc));
+        }
+    }
+    if out.is_empty() {
+        out.push((fallback, 0.0));
+    }
+    out
+}
+
+/// Jointly select `(pitch_x, pitch_y)` from both axes' autocorrelation candidates so that
+/// single-axis half-pitch/double-pitch harmonic errors (common on diamond or borderless tiles)
+/// are rejected via tile aspect-ratio consistency.
+fn estimate_pitch_pair(sig: &AxisSignals) -> (f64, f64) {
+    let cx = combined_autocorr(&sig.px, &sig.ex, &sig.vx);
+    let cy = combined_autocorr(&sig.py, &sig.ey, &sig.vy);
+    let xs = pitch_candidates_from_autocorr(&cx);
+    let ys = pitch_candidates_from_autocorr(&cy);
+
+    let max_sx = xs.iter().map(|v| v.1).fold(0.0f64, f64::max).max(1e-6);
+    let max_sy = ys.iter().map(|v| v.1).fold(0.0f64, f64::max).max(1e-6);
+
+    // Penalise a candidate if any integer sub-multiple (p/2, p/3, p/4, p/5) is also a strong
+    // fundamental peak on the same axis — prevents picking 2x/3x/4x harmonics.
+    let harmonic_pen = |cands: &[(f64, f64)], p: f64, sc: f64| -> f64 {
+        let is_multiple = (2..=5).any(|m| {
+            let sub = p / m as f64;
+            sub >= 14.0
+                && cands.iter().any(|&(hp, hsc)| {
+                    (hp - sub).abs() <= (sub * 0.08).max(2.0) && hsc >= 0.65 * sc
+                })
+        });
+        if is_multiple { 0.45 } else { 0.0 }
+    };
+
+    let mut best = (xs[0].0, ys[0].0);
+    let mut best_score = f64::MIN;
+    for &(px, sx) in &xs {
+        let nx = sx / max_sx - harmonic_pen(&xs, px, sx);
+        for &(py, sy) in &ys {
+            let ny = sy / max_sy - harmonic_pen(&ys, py, sy);
+            let r = (px / py).max(py / px);
+            let aspect_pen = if r <= 1.35 {
+                0.0
+            } else if r <= 1.65 {
+                (r - 1.35) * 0.45
+            } else {
+                0.135 + (r - 1.65) * 1.4
+            };
+            let total = nx + ny - aspect_pen;
+            if total > best_score {
+                best_score = total;
+                best = (px, py);
+            }
+        }
+    }
+    best
+}
+
+#[allow(dead_code)]
 pub fn estimate_pitch(profile: &[f64]) -> f64 {
     let (min_lag, fallback) = (15usize, 45.0);
     let n = profile.len();
@@ -56,47 +268,10 @@ pub fn estimate_pitch(profile: &[f64]) -> f64 {
     if cand.is_empty() {
         return fallback;
     }
-    let comb_score = |l: f64| -> f64 {
-        let mut vals = Vec::new();
-        for k in 1..=6 {
-            let pos = pyround(k as f64 * l) as usize;
-            if pos + 1 >= n || k as f64 * l > n as f64 * 0.6 {
-                break;
-            }
-            let lo = pos.saturating_sub(1);
-            vals.push(c[lo..pos + 2].iter().cloned().fold(f64::MIN, f64::max));
-        }
-        if vals.is_empty() { 0.0 } else { vals.iter().sum::<f64>() / vals.len() as f64 }
-    };
-    let scores: Vec<f64> = cand.iter().map(|&i| comb_score(i as f64)).collect();
+    let scores: Vec<f64> = cand.iter().map(|&i| comb_score_at(&c, i as f64)).collect();
     let top = scores.iter().cloned().fold(f64::MIN, f64::max);
     let p0 = cand.iter().zip(&scores).find(|(_, &s)| s >= 0.65 * top).map(|(&i, _)| i).unwrap() as f64;
-
-    let mut pk = p0;
-    let (mut ks, mut ls): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
-    for k in 1..=12usize {
-        if k as f64 * pk >= n as f64 * 0.6 {
-            break;
-        }
-        let half = 1.5 + 0.3 * k as f64;
-        let lo = (pyround(k as f64 * pk - half)).max(1) as usize;
-        let hi = (pyround(k as f64 * pk + half)).min(n as i64 - 2) as usize;
-        if hi <= lo {
-            break;
-        }
-        let j = lo + argmax(&c[lo..=hi]);
-        if j == lo || j == hi || c[j] <= 0.15 {
-            continue;
-        }
-        let d = c[j - 1] - 2.0 * c[j] + c[j + 1];
-        let off = if d < 0.0 { 0.5 * (c[j - 1] - c[j + 1]) / d } else { 0.0 };
-        ks.push(k as f64);
-        ls.push(j as f64 + off);
-        let num: f64 = ks.iter().zip(&ls).map(|(a, b)| a * b).sum();
-        let den: f64 = ks.iter().map(|a| a * a).sum();
-        pk = num / den;
-    }
-    if ks.is_empty() { p0 } else { pk }
+    refine_pitch_harmonics(&c, p0)
 }
 
 fn fmod(x: f64, m: f64) -> f64 {
@@ -114,25 +289,12 @@ fn fold(profile: &[f64], pitch: f64, nb: usize) -> Vec<f64> {
     (0..nb).map(|i| sum[i] / cnt[i].max(1.0)).collect()
 }
 
-fn lattice_phase(profile: &[f64], pitch: f64) -> f64 {
-    let mut nb = 8usize.max(pyround(pitch * 2.0) as usize);
-    nb += nb % 2;
-    let f = fold(profile, pitch, nb);
-    let mean = f.iter().sum::<f64>() / nb as f64;
-    let fc: Vec<f64> = f.iter().map(|v| v - mean).collect();
-    let h = nb / 2;
-    let sym: Vec<f64> = (0..nb)
-        .map(|k| (1..h).map(|t| fc[(k + t) % nb] * fc[(k + nb - t) % nb]).sum())
-        .collect();
-    let comb: Vec<f64> = (0..h).map(|k| sym[k] + sym[k + h]).collect();
-    let k = argmax(&comb);
-
-    let win = 3usize.max(pyround(0.14 * nb as f64) as usize);
+fn circular_smooth(f: &[f64], win: usize) -> Vec<f64> {
+    let nb = f.len();
     let mut ext = Vec::with_capacity(nb + 2 * win);
     ext.extend_from_slice(&f[nb - win..]);
-    ext.extend_from_slice(&f);
+    ext.extend_from_slice(f);
     ext.extend_from_slice(&f[..win]);
-    // np.convolve(ext, ones(win)/win, mode='same')
     let nfull = ext.len() + win - 1;
     let mut full = vec![0.0; nfull];
     for (i, &e) in ext.iter().enumerate() {
@@ -142,18 +304,61 @@ fn lattice_phase(profile: &[f64], pitch: f64) -> f64 {
     }
     let start = (win - 1) / 2;
     let same = &full[start..start + ext.len()];
-    let sm = &same[win..same.len() - win];
-    let peak = argmax(sm) as i64;
-    let dist = |c: usize| {
-        let c = c as i64;
-        ((c - peak).rem_euclid(nb as i64)).min((peak - c).rem_euclid(nb as i64))
+    same[win..same.len() - win].to_vec()
+}
+
+fn circular_symmetry(f: &[f64]) -> Vec<f64> {
+    let nb = f.len();
+    let h = nb / 2;
+    let mean = f.iter().sum::<f64>() / nb as f64;
+    let fc: Vec<f64> = f.iter().map(|v| v - mean).collect();
+    let sym: Vec<f64> = (0..nb)
+        .map(|k| (1..h).map(|t| fc[(k + t) % nb] * fc[(k + nb - t) % nb]).sum())
+        .collect();
+    let scale = sym.iter().map(|v| v.abs()).fold(0.0f64, f64::max).max(1e-9);
+    sym.into_iter().map(|v| v / scale).collect()
+}
+
+/// Phase of the cell boundary using BOTH gradient projection (`grad`) and cross-line color
+/// variance (`var`). Finds the two conjugate symmetry axes `k` and `k + h` (boundary vs center),
+/// then selects the boundary via minimum cross-line color variance (which holds for square
+/// borders, diamonds, circles, and borderless icons alike), falling back to gradient peak when
+/// variance is inconclusive.
+fn lattice_phase_combined(grad: &[f64], var: &[f64], pitch: f64) -> f64 {
+    let mut nb = 8usize.max(pyround(pitch * 2.0) as usize);
+    nb += nb % 2;
+    let fg = fold(grad, pitch, nb);
+    let fv = fold(var, pitch, nb);
+    let h = nb / 2;
+    let sg = circular_symmetry(&fg);
+    let sv = circular_symmetry(&fv);
+    let comb: Vec<f64> = (0..h).map(|k| (sg[k] + sg[k + h]) + (sv[k] + sv[k + h])).collect();
+    let k = argmax(&comb);
+
+    let win = 3usize.max(pyround(0.14 * nb as f64) as usize);
+    let sm_v = circular_smooth(&fv, win);
+    let vk = sm_v[k];
+    let vkh = sm_v[k + h];
+    let vmax = vk.max(vkh).max(1e-6);
+
+    let best = if (vk - vkh).abs() > 0.08 * vmax {
+        // Boundary lies at the valley of cross-line color variance (uniform border or background gap)
+        if vk <= vkh { k } else { k + h }
+    } else {
+        // Fallback: classic gradient peak near the border
+        let sm_g = circular_smooth(&fg, win);
+        let peak = argmax(&sm_g) as i64;
+        let dist = |c: usize| {
+            let c = c as i64;
+            ((c - peak).rem_euclid(nb as i64)).min((peak - c).rem_euclid(nb as i64))
+        };
+        if dist(k) <= dist(k + h) { k } else { k + h }
     };
-    let best = if dist(k) <= dist(k + h) { k } else { k + h };
     (best % nb) as f64 / nb as f64 * pitch
 }
 
-fn axis_lattice(profile: &[f64], size: usize, pitch: f64) -> (f64, usize) {
-    let mut first = fmod(lattice_phase(profile, pitch), pitch);
+fn axis_lattice_combined(grad: &[f64], var: &[f64], size: usize, pitch: f64) -> (f64, usize) {
+    let mut first = fmod(lattice_phase_combined(grad, var, pitch), pitch);
     if first - pitch > -0.15 * pitch {
         first -= pitch;
     }
@@ -161,7 +366,14 @@ fn axis_lattice(profile: &[f64], size: usize, pitch: f64) -> (f64, usize) {
     (first, n.max(1) as usize)
 }
 
-fn boundary_ok(profile: &[f64], first: f64, pitch: f64, ncell: usize, size: usize) -> Vec<bool> {
+fn boundary_ok_combined(
+    grad: &[f64],
+    var: &[f64],
+    first: f64,
+    pitch: f64,
+    ncell: usize,
+    size: usize,
+) -> Vec<bool> {
     let win = 3i64.max(pyround(pitch * 0.2));
     let mut e: Vec<Option<f64>> = Vec::new();
     for k in 0..=ncell {
@@ -171,7 +383,7 @@ fn boundary_ok(profile: &[f64], first: f64, pitch: f64, ncell: usize, size: usiz
         if hi > 0 && lo < size as i64 && hi > lo {
             let a = lo.max(0) as usize;
             let b = (hi.min(size as i64)) as usize;
-            e.push(Some(profile[a..b].iter().cloned().fold(f64::MIN, f64::max)));
+            e.push(Some(grad[a..b].iter().cloned().fold(f64::MIN, f64::max)));
         } else {
             e.push(None);
         }
@@ -179,7 +391,29 @@ fn boundary_ok(profile: &[f64], first: f64, pitch: f64, ncell: usize, size: usiz
     let vals: Vec<f64> = e.iter().flatten().cloned().collect();
     let r = if vals.is_empty() { 1.0 } else { median(&vals) };
     let e: Vec<f64> = e.into_iter().map(|v| v.unwrap_or(r)).collect();
-    (0..ncell).map(|k| e[k] >= 0.25 * r && e[k + 1] >= 0.25 * r).collect()
+
+    // Also measure cell interior foreground variance (supports diamond / borderless tiles whose
+    // borders do not produce sharp vertical/horizontal edge spikes).
+    let mut interior: Vec<f64> = Vec::with_capacity(ncell);
+    for k in 0..ncell {
+        let c0 = pyround(first + (k as f64 + 0.2) * pitch).max(0) as usize;
+        let c1 = (pyround(first + (k as f64 + 0.8) * pitch).min(size as i64)).max(0) as usize;
+        if c1 > c0 {
+            let mean = var[c0..c1].iter().sum::<f64>() / (c1 - c0) as f64;
+            interior.push(mean);
+        } else {
+            interior.push(0.0);
+        }
+    }
+    let iv_med = if interior.is_empty() { 1.0 } else { median(&interior) };
+
+    (0..ncell)
+        .map(|k| {
+            let border_hit = e[k] >= 0.25 * r && e[k + 1] >= 0.25 * r;
+            let interior_hit = interior[k] >= (0.25 * iv_med).max(3.0);
+            border_hit || interior_hit
+        })
+        .collect()
 }
 
 /// Lattice alignment inside `approx` (the user's rough selection).
@@ -191,27 +425,14 @@ pub fn align_grid_lattice(img: &Image, approx: Option<Roi>) -> Roi {
     let rh = approx.h.min(img.h as i64 - ry);
     let sub = img.crop(rx as usize, ry as usize, rw as usize, rh as usize);
     let (w, h) = (sub.w, sub.h);
-    let g = gray(&sub);
-    let gx = sobel(&g, w, h, true);
-    let gy = sobel(&g, w, h, false);
-    let mut px = vec![0.0; w];
-    let mut py = vec![0.0; h];
-    for y in 0..h {
-        for x in 0..w {
-            px[x] += gx[y * w + x].abs();
-            py[y] += gy[y * w + x].abs();
-        }
-    }
-    px.iter_mut().for_each(|v| *v /= h as f64);
-    py.iter_mut().for_each(|v| *v /= w as f64);
+    let sig = compute_axis_signals(&sub);
 
-    let pitch_x = estimate_pitch(&px);
-    let pitch_y = estimate_pitch(&py);
-    let (fx, ncx) = axis_lattice(&px, w, pitch_x);
-    let (fy, ncy) = axis_lattice(&py, h, pitch_y);
+    let (pitch_x, pitch_y) = estimate_pitch_pair(&sig);
+    let (fx, ncx) = axis_lattice_combined(&sig.px, &sig.vx, w, pitch_x);
+    let (fy, ncy) = axis_lattice_combined(&sig.py, &sig.vy, h, pitch_y);
 
-    let mut col_ok = boundary_ok(&px, fx, pitch_x, ncx, w);
-    let mut row_ok = boundary_ok(&py, fy, pitch_y, ncy, h);
+    let mut col_ok = boundary_ok_combined(&sig.px, &sig.vx, fx, pitch_x, ncx, w);
+    let mut row_ok = boundary_ok_combined(&sig.py, &sig.vy, fy, pitch_y, ncy, h);
     if !col_ok.iter().any(|&b| b) {
         col_ok.iter_mut().for_each(|b| *b = true);
     }
@@ -250,21 +471,8 @@ pub struct GridInfo {
 /// estimate_adaptive_grid(): rows/cols of an already cropped board image.
 pub fn estimate_adaptive_grid(roi_img: &Image) -> GridInfo {
     let (w, h) = (roi_img.w, roi_img.h);
-    let g = gray(roi_img);
-    let gx = sobel(&g, w, h, true);
-    let gy = sobel(&g, w, h, false);
-    let mut px = vec![0.0; w];
-    let mut py = vec![0.0; h];
-    for y in 0..h {
-        for x in 0..w {
-            px[x] += gx[y * w + x].abs();
-            py[y] += gy[y * w + x].abs();
-        }
-    }
-    px.iter_mut().for_each(|v| *v /= h as f64);
-    py.iter_mut().for_each(|v| *v /= w as f64);
-    let pitch_x = estimate_pitch(&px);
-    let pitch_y = estimate_pitch(&py);
+    let sig = compute_axis_signals(roi_img);
+    let (pitch_x, pitch_y) = estimate_pitch_pair(&sig);
     let cols = pyround(w as f64 / pitch_x).max(1) as usize;
     let rows = pyround(h as f64 / pitch_y).max(1) as usize;
     GridInfo { rows, cols, cell_w: w as f64 / cols as f64, cell_h: h as f64 / rows as f64, pitch_x, pitch_y }
@@ -451,5 +659,88 @@ mod tests {
 
     fn known_fit_for_test(img: &Image, rough: Roi, rows: usize, cols: usize) -> KnownFit {
         fit_known_grid(img, rough, rows, cols)
+    }
+
+    /// Synthetic 8x10 board of diamond-shaped tiles (no square borders!) on a dark background
+    /// with outer margin: verify pitch, rows/cols, and phase alignment (no 2:1 stretch or half-cell shift).
+    #[test]
+    fn diamond_tiles_grid_calibration_no_stretch() {
+        let (rows, cols) = (8usize, 10usize);
+        let (cw, ch) = (48usize, 48usize);
+        let (mx, my) = (32usize, 26usize);
+        let w = cols * cw + 2 * mx;
+        let h = rows * ch + 2 * my;
+        let mut img = Image::new(w, h);
+        // Dark background
+        for px in img.data.chunks_exact_mut(3) {
+            px[0] = 24;
+            px[1] = 28;
+            px[2] = 36;
+        }
+        let palette: [[u8; 3]; 6] = [
+            [230, 70, 70],
+            [70, 210, 90],
+            [70, 140, 240],
+            [240, 200, 50],
+            [210, 80, 220],
+            [60, 215, 215],
+        ];
+        let rad = 20i32;
+        for r in 0..rows {
+            for c in 0..cols {
+                let col = palette[(r * 3 + c * 5) % palette.len()];
+                let cx = (mx + c * cw + cw / 2) as i32;
+                let cy = (my + r * ch + ch / 2) as i32;
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let manhattan = dx.abs() + dy.abs();
+                        if manhattan <= rad {
+                            let x = (cx + dx) as usize;
+                            let y = (cy + dy) as usize;
+                            let i = (y * w + x) * 3;
+                            // Bright rim + coloured diamond body
+                            let boost = if manhattan >= rad - 2 { 35i16 } else { 0 };
+                            img.data[i] = (col[0] as i16 + boost).clamp(0, 255) as u8;
+                            img.data[i + 1] = (col[1] as i16 + boost).clamp(0, 255) as u8;
+                            img.data[i + 2] = (col[2] as i16 + boost).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+
+        // User drags a rough ROI with ~12px slack around the diamond board
+        let rough = Roi {
+            x: (mx - 12) as i64,
+            y: (my - 10) as i64,
+            w: (cols * cw + 24) as i64,
+            h: (rows * ch + 20) as i64,
+        };
+        let refined = refine_board_roi(&img, rough);
+        let cropped = img.crop(
+            refined.x as usize,
+            refined.y as usize,
+            refined.w as usize,
+            refined.h as usize,
+        );
+        let grid = estimate_adaptive_grid(&cropped);
+
+        assert_eq!(grid.rows, rows, "rows mismatch: got {} (pitch_y={:.2})", grid.rows, grid.pitch_y);
+        assert_eq!(grid.cols, cols, "cols mismatch: got {} (pitch_x={:.2})", grid.cols, grid.pitch_x);
+        assert!((grid.cell_w - cw as f64).abs() <= 2.0, "cell_w stretched: {:.2}", grid.cell_w);
+        assert!((grid.cell_h - ch as f64).abs() <= 2.0, "cell_h stretched: {:.2}", grid.cell_h);
+        // Phase check: refined.x / refined.y should align near (mx, my), NOT shifted by half a tile (24px)
+        assert!(
+            (refined.x - mx as i64).abs() <= 5,
+            "x phase shifted: got {}, expected ~{}",
+            refined.x,
+            mx
+        );
+        assert!(
+            (refined.y - my as i64).abs() <= 5,
+            "y phase shifted: got {}, expected ~{}",
+            refined.y,
+            my
+        );
     }
 }

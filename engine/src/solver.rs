@@ -583,4 +583,22 @@ mod tests {
         assert!(solver.can_connect(&board, a, b).is_none());
         assert!(solver.can_connect(&board.without_obstacles(), a, b).is_some());
     }
+
+    #[test]
+    fn test_relaxed_board_tries_passing_unknown() {
+        // [1, ?, 1] with outer ring blocked: normal & without_obstacles both block,
+        // without_obstacles_and_unknown allows trying to route through `?`.
+        let mut board = Board::new(1, 3);
+        board.set(0, 0, 1);
+        board.set(0, 1, crate::board::UNKNOWN);
+        board.set(0, 2, 1);
+        let solver = Solver::with_config(SolverConfig {
+            allow_outer_path: false,
+            ..SolverConfig::default()
+        });
+        let (a, b) = (Point::new(0, 0), Point::new(0, 2));
+        assert!(solver.can_connect(&board, a, b).is_none());
+        assert!(solver.can_connect(&board.without_obstacles(), a, b).is_none());
+        assert!(solver.can_connect(&board.without_obstacles_and_unknown(), a, b).is_some());
+    }
 }

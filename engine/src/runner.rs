@@ -420,6 +420,21 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                 }
             }
         }
+        if best_match.is_none() && profile.rules.ignore_obstacles_when_stuck {
+            let relaxed_unk = board.without_obstacles_and_unknown();
+            if relaxed_unk.cells != board.cells {
+                best_match = solver
+                    .find_all_matches(&relaxed_unk)
+                    .into_iter()
+                    .find(|c| !failed_pairs.contains(&(c.p1, c.p2)));
+                if let Some(m) = &best_match {
+                    send_log(format!(
+                        "[Fallback] 無一般解，嘗試穿過未知格 (?): {} <-> {} (Tile #{})",
+                        m.p1, m.p2, m.tile_id
+                    ));
+                }
+            }
+        }
 
         // Pre-click recheck + Gate 1 (pre-click snapshot) & Gate 2 (double-frame stability check)
         let mut pre_click_pair: Option<(image::RgbaImage, image::RgbaImage, bool)> = None;

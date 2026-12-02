@@ -163,6 +163,19 @@ impl Board {
         b
     }
 
+    /// Copy of the board in which both OBSTACLE and UNKNOWN (`?`) cells are temporarily
+    /// treated as EMPTY (used as a last-resort fallback when complex backgrounds are
+    /// misclassified as UNKNOWN).
+    pub fn without_obstacles_and_unknown(&self) -> Board {
+        let mut b = self.clone();
+        for v in b.cells.iter_mut() {
+            if *v == OBSTACLE || *v == UNKNOWN {
+                *v = EMPTY;
+            }
+        }
+        b
+    }
+
     /// Cells that could not be recognised (see `UNKNOWN`).
     pub fn unknown_points(&self) -> Vec<Point> {
         let mut v = Vec::new();

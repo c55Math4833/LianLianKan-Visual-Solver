@@ -457,6 +457,21 @@ fn run(args: &EngineArgs, skip_start: bool) -> Result<()> {
                 }
             }
         }
+        if best_match.is_none() && profile.rules.ignore_obstacles_when_stuck {
+            let relaxed_unk = board.without_obstacles_and_unknown();
+            if relaxed_unk.cells != board.cells {
+                best_match = solver
+                    .find_all_matches(&relaxed_unk)
+                    .into_iter()
+                    .find(|c| !failed_pairs.contains(&(c.p1, c.p2)));
+                if let Some(m) = &best_match {
+                    println!(
+                        "[Fallback] No normal move. Trying to pass through unknown (?): {} <-> {} (Tile #{})",
+                        m.p1, m.p2, m.tile_id
+                    );
+                }
+            }
+        }
 
         // Re-check both target cells on a FRESH capture right before clicking
         // (board may have changed / animation / highlight since the scan).

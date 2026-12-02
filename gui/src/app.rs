@@ -14,10 +14,11 @@ use studio::calibrate::Roi;
 use studio::capture::{self, Monitor};
 use studio::imgproc::{resize, Image};
 use studio::workflow::{
-    analyze_rough_roi_and_save, augment_board_and_save, clear_modeling_data, delete_board_snapshot,
-    load_board_snapshots, load_profile_for_editor, make_board_id, reaim_profile_roi,
-    rematch_saved_board, save_board_snapshot, save_editor_state, select_roi_on_monitor,
-    select_roi_on_monitor_with_grid, BoardEditorData, CellKind, EditorTemplate, SavedBoard,
+    analyze_board_with_grid_and_save, analyze_rough_roi_and_save, augment_board_and_save,
+    clear_modeling_data, delete_board_snapshot, load_board_snapshots, load_profile_for_editor,
+    make_board_id, reaim_profile_roi, rematch_saved_board, save_board_snapshot, save_editor_state,
+    select_roi_on_monitor, select_roi_on_monitor_with_grid, BoardEditorData, CellKind,
+    EditorTemplate, SavedBoard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,8 @@ pub struct LianLianKanApp {
     pub selected_cells: BTreeSet<(usize, usize)>,
     pub highlight_class_id: Option<i64>,
     pub assign_class_id: i64,
+    pub edit_rows: usize,
+    pub edit_cols: usize,
     pub pending_deleted_files: Vec<String>,
     pub confirm_clear_modeling: bool,
     pub studio_busy: bool,
@@ -121,6 +124,8 @@ impl LianLianKanApp {
             selected_cells: BTreeSet::new(),
             highlight_class_id: None,
             assign_class_id: 1,
+            edit_rows: 0,
+            edit_cols: 0,
             pending_deleted_files: Vec::new(),
             confirm_clear_modeling: false,
             studio_busy: false,
@@ -236,6 +241,8 @@ impl LianLianKanApp {
             data.cells = sb.cells;
             data.board_image = Some(sb.board_image);
         }
+        self.edit_rows = sb.rows;
+        self.edit_cols = sb.cols;
         self.active_board_idx = Some(idx);
     }
 
@@ -320,7 +327,58 @@ impl LianLianKanApp {
             let tex = rgb_to_texture(ctx, format!("tpl_{}", t.id), &t.image);
             self.template_textures.insert(t.id, tex);
         }
+        self.edit_rows = data.rows;
+        self.edit_cols = data.cols;
         self.editor_data = Some(data);
+    }
+
+    /// Re-slice and re-cluster the active board image using user-specified `(edit_rows, edit_cols)`.
+    pub fn reslice_active_board(&mut self, ctx: &egui::Context) {
+        let rows = self.edit_rows.max(1);
+        let cols = self.edit_cols.max(1);
+        let Some((board_img, roi)) = self
+            .editor_data
+            .as_ref()
+            .and_then(|d| d.board_image.clone().map(|img| (img, d.roi)))
+        else {
+            self.set_status("目前沒有可重新切格的原始盤面影像。", true);
+            return;
+        };
+
+        match analyze_board_with_grid_and_save(
+            &board_img,
+            roi,
+            rows,
+            cols,
+            &self.profile_path,
+            &self.templates_dir,
+        ) {
+            Ok(data) => {
+                if let Some(idx) = self.active_board_idx {
+                    if let Some(sb) = self.saved_boards.get_mut(idx) {
+                        sb.rows = data.rows;
+                        sb.cols = data.cols;
+                        sb.cells = data.cells.clone();
+                        sb.board_image = board_img;
+                        let _ = save_board_snapshot(&self.profile_path, sb);
+                    }
+                }
+                let msg = format!(
+                    "已依 {}×{} 重新切格並聚類（共 {} 個類別，已更新 {:?}）",
+                    data.rows,
+                    data.cols,
+                    data.templates.len(),
+                    self.profile_path
+                );
+                self.load_editor_data(ctx, data);
+                self.dirty = false;
+                self.push_log(format!("[Studio] {msg}"));
+                self.set_status(msg, false);
+            }
+            Err(e) => {
+                self.set_status(format!("重新切格失敗：{e:#}"), true);
+            }
+        }
     }
 
     // ── Studio Background Actions ────────────────────────────────────────────
@@ -531,22 +589,19 @@ impl LianLianKanApp {
             }
         });
 
-        let grid_hint = self.editor_data.as_ref().and_then(|d| {
-            if d.rows > 0 && d.cols > 0 { Some((d.rows, d.cols)) } else { None }
-        });
         let profile_path = self.profile_path.clone();
         let templates_dir = self.templates_dir.clone();
         let (tx, rx) = mpsc::channel();
         self.studio_rx = Some(rx);
         self.studio_busy = true;
         self.should_restore_window = true;
-        self.set_status("請在螢幕上將紅黃框（含網格輔助線）對準新的棋盤位置…", false);
+        self.set_status("請在螢幕上框選新的棋盤範圍（將自動透過辨識與模板重新歸納列數、欄數與 ROI）…", false);
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(260));
             let res = (|| -> anyhow::Result<Option<studio::workflow::ReaimResult>> {
                 let Some((screen, rough)) =
-                    select_roi_on_monitor_with_grid(&mon, initial, grid_hint)?
+                    select_roi_on_monitor_with_grid(&mon, initial, None)?
                 else {
                     return Ok(None);
                 };
@@ -555,8 +610,14 @@ impl LianLianKanApp {
             })();
             let msg = match res {
                 Ok(Some(r)) => {
+                    let dim_info = if (r.old_rows, r.old_cols) != (r.new_rows, r.new_cols) {
+                        format!("格數 {}×{} → {}×{}", r.old_rows, r.old_cols, r.new_rows, r.new_cols)
+                    } else {
+                        format!("格數 {}×{}", r.new_rows, r.new_cols)
+                    };
                     let s = format!(
-                        "重新對準完成！新 ROI ({},{},{}×{})，縮放 {:.2}x/{:.2}x，可信度 {:.0}%，即時更新 {} 種模板",
+                        "重新對準完成！{}，新 ROI ({},{},{}×{})，縮放 {:.2}x/{:.2}x，可信度 {:.0}%，即時更新 {} 種模板",
+                        dim_info,
                         r.new_roi.x,
                         r.new_roi.y,
                         r.new_roi.w,

@@ -223,8 +223,15 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         }
     }
 
+    let has_board_image = data.board_image.is_some();
+    let augment_mode = data.augment_mode;
+    let cur_rows = data.rows;
+    let cur_cols = data.cols;
+    let class_count = counts.len();
+
+    let mut do_reslice = false;
     ui.horizontal_wrapped(|ui| {
-        if !data.augment_mode {
+        if !augment_mode {
             let (txt, col) = if parity_ok {
                 ("✔ 奇偶性檢查通過", Color32::from_rgb(63, 185, 80))
             } else {
@@ -235,14 +242,40 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
         }
         ui.label(format!(
             "棋盤 {}×{} ｜ 可消除 {} 格（{} 類）｜ 障礙物 {} 格 ｜ 空格 {} 格",
-            data.rows,
-            data.cols,
+            cur_rows,
+            cur_cols,
             n_match,
-            counts.len(),
+            class_count,
             n_obst,
             n_empty
         ));
+        if has_board_image {
+            ui.separator();
+            ui.label("格數修正:");
+            ui.add(
+                egui::DragValue::new(&mut app.edit_rows)
+                    .range(1..=40)
+                    .prefix("列 "),
+            );
+            ui.label("×");
+            ui.add(
+                egui::DragValue::new(&mut app.edit_cols)
+                    .range(1..=40)
+                    .prefix("欄 "),
+            );
+            if ui
+                .small_button("🔄 依此格數重切")
+                .on_hover_text("若自動估計的列數/欄數有誤或物件被拉伸，可手動輸入正確格數並立即重新切格聚類")
+                .clicked()
+            {
+                do_reslice = true;
+            }
+        }
     });
+    if do_reslice {
+        app.reslice_active_board(ctx);
+        return;
+    }
 
     ui.add_space(4.0);
 
@@ -332,11 +365,22 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
 
     ui.add_space(6.0);
 
-    // Interactive board grid
+    // Interactive board grid (preserve real cell aspect ratio instead of forcing squares)
     let Some(data) = &app.editor_data else { return };
     let rows = data.rows;
     let cols = data.cols;
-    let cell_px = if rows.max(cols) <= 16 { 46.0 } else { 34.0 };
+    let base_px = if rows.max(cols) <= 16 { 46.0_f32 } else { 34.0_f32 };
+    let aspect = data
+        .cells
+        .first()
+        .filter(|c| c.image.w > 0 && c.image.h > 0)
+        .map(|c| (c.image.w as f32 / c.image.h as f32).clamp(0.55, 1.8))
+        .unwrap_or(1.0);
+    let cell_size = if aspect >= 1.0 {
+        Vec2::new(base_px, (base_px / aspect).max(20.0))
+    } else {
+        Vec2::new((base_px * aspect).max(20.0), base_px)
+    };
     let mut clicked_cell: Option<(usize, usize)> = None;
 
     egui::ScrollArea::both()
@@ -355,7 +399,7 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
                         let is_hl = app.highlight_class_id == Some(eff_id) && eff_kind == CellKind::Matchable;
 
                         let (rect, resp) = ui.allocate_exact_size(
-                            Vec2::splat(cell_px),
+                            cell_size,
                             egui::Sense::click(),
                         );
                         if resp.clicked() {

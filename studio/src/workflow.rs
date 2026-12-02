@@ -74,6 +74,10 @@ pub struct BoardEditorData {
 pub struct ReaimResult {
     pub old_roi: Roi,
     pub new_roi: Roi,
+    pub old_rows: usize,
+    pub old_cols: usize,
+    pub new_rows: usize,
+    pub new_cols: usize,
     pub confidence: f64,
     pub fx: f64,
     pub fy: f64,
@@ -253,8 +257,8 @@ pub fn analyze_rough_roi_and_save(
     analyze_board_and_save(&board, profile_roi, profile_path, templates_dir)
 }
 
-/// Analyze an already-cropped board image, write `game_profile.json` + `templates/*.png`,
-/// and return `BoardEditorData`.
+/// Analyze an already-cropped board image using automatic grid estimation, write
+/// `game_profile.json` + `templates/*.png`, and return `BoardEditorData`.
 pub fn analyze_board_and_save(
     board: &Image,
     profile_roi: Roi,
@@ -262,8 +266,32 @@ pub fn analyze_board_and_save(
     templates_dir: &Path,
 ) -> Result<BoardEditorData> {
     let grid = estimate_adaptive_grid(board);
+    analyze_board_with_grid_and_save(
+        board,
+        profile_roi,
+        grid.rows,
+        grid.cols,
+        profile_path,
+        templates_dir,
+    )
+}
+
+/// Analyze an already-cropped board image with explicit `(rows, cols)`, write
+/// `game_profile.json` + `templates/*.png`, and return `BoardEditorData`.
+pub fn analyze_board_with_grid_and_save(
+    board: &Image,
+    profile_roi: Roi,
+    rows: usize,
+    cols: usize,
+    profile_path: &Path,
+    templates_dir: &Path,
+) -> Result<BoardEditorData> {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let cell_w = board.w as f64 / cols as f64;
+    let cell_h = board.h as f64 / rows as f64;
     let board_roi = Roi { x: 0, y: 0, w: board.w as i64, h: board.h as i64 };
-    let classified = classify_cells(slice_cells(board, board_roi, grid.rows, grid.cols));
+    let classified = classify_cells(slice_cells(board, board_roi, rows, cols));
     let tile_indices: Vec<usize> = (0..classified.len())
         .filter(|&i| classified[i].ty == CellType::Matchable)
         .collect();
@@ -338,10 +366,10 @@ pub fn analyze_board_and_save(
         "name": "LianLianKan Studio Profile",
         "version": "1.0",
         "board": {
-            "rows": grid.rows,
-            "cols": grid.cols,
+            "rows": rows,
+            "cols": cols,
             "roi": {"x": profile_roi.x, "y": profile_roi.y, "width": profile_roi.w, "height": profile_roi.h},
-            "cell_size": {"w": r2(grid.cell_w), "h": r2(grid.cell_h)},
+            "cell_size": {"w": r2(cell_w), "h": r2(cell_h)},
             "offset": {"x": profile_roi.x, "y": profile_roi.y}
         },
         "matcher": {
@@ -358,8 +386,8 @@ pub fn analyze_board_and_save(
     std::fs::write(profile_path, serde_json::to_string_pretty(&profile_json)?)?;
 
     Ok(BoardEditorData {
-        rows: grid.rows,
-        cols: grid.cols,
+        rows,
+        cols,
         roi: profile_roi,
         augment_mode: false,
         cells,
@@ -708,7 +736,9 @@ fn rescale_templates(dir: &Path, fx: f64, fy: f64) -> Result<usize> {
     Ok(n)
 }
 
-/// Re-aim an existing profile's ROI after moving or resizing the game window.
+/// Re-aim an existing profile's ROI and re-infer `(rows, cols)` WITHOUT assuming the board
+/// kept its previous dimensions. Combines adaptive grid calibration with template-library
+/// verification so games that freely change rows, columns, or tile sizes are handled accurately.
 pub fn reaim_profile_roi(
     screen: &Image,
     mon: &Monitor,
@@ -721,17 +751,19 @@ pub fn reaim_profile_roi(
     }
     let mut prof: Value = serde_json::from_slice(&std::fs::read(profile_path)?)?;
     let b = &prof["board"];
-    let rows = b["rows"].as_i64().context("profile 缺少 board.rows")? as usize;
-    let cols = b["cols"].as_i64().context("profile 缺少 board.cols")? as usize;
+    let old_rows = b["rows"].as_i64().unwrap_or(1).max(1) as usize;
+    let old_cols = b["cols"].as_i64().unwrap_or(1).max(1) as usize;
     let old_roi = Roi {
-        x: b["roi"]["x"].as_i64().context("profile 缺少 board.roi.x")?,
-        y: b["roi"]["y"].as_i64().context("profile 缺少 board.roi.y")?,
-        w: b["roi"]["width"].as_i64().context("profile 缺少 board.roi.width")?,
-        h: b["roi"]["height"].as_i64().context("profile 缺少 board.roi.height")?,
+        x: b["roi"]["x"].as_i64().unwrap_or(0),
+        y: b["roi"]["y"].as_i64().unwrap_or(0),
+        w: b["roi"]["width"].as_i64().unwrap_or(rough.w).max(1),
+        h: b["roi"]["height"].as_i64().unwrap_or(rough.h).max(1),
     };
-    let (ocw, och) = (old_roi.w as f64 / cols as f64, old_roi.h as f64 / rows as f64);
+    let (ocw, och) = (
+        (old_roi.w as f64 / old_cols as f64).max(1.0),
+        (old_roi.h as f64 / old_rows as f64).max(1.0),
+    );
 
-    let fit = fit_known_grid(screen, rough, rows, cols);
     let pdir = std::fs::canonicalize(profile_path)
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -742,44 +774,173 @@ pub fn reaim_profile_roi(
         if cand.is_dir() { cand } else { templates_dir.to_path_buf() }
     };
     let library = if tdir.is_dir() {
-        load_library(&prof, &pdir, &tdir).ok().map(|l| l.0)
+        load_library(&prof, &pdir, &tdir).ok().map(|l| l.0).filter(|l| !l.is_empty())
     } else {
         None
     };
 
-    let mut froi = fit.roi;
+    // 1. Dimension-independent adaptive calibration on `rough`
+    let auto_roi = refine_board_roi(screen, rough);
+    let auto_crop = screen.crop(
+        auto_roi.x.max(0) as usize,
+        auto_roi.y.max(0) as usize,
+        auto_roi.w.max(1) as usize,
+        auto_roi.h.max(1) as usize,
+    );
+    let auto_grid = estimate_adaptive_grid(&auto_crop);
+    let rough_crop = screen.crop(
+        rough.x.max(0) as usize,
+        rough.y.max(0) as usize,
+        rough.w.max(1) as usize,
+        rough.h.max(1) as usize,
+    );
+    let rough_grid = estimate_adaptive_grid(&rough_crop);
+
+    let mut froi = auto_roi;
+    let mut new_rows = auto_grid.rows;
+    let mut new_cols = auto_grid.cols;
+    let mut confidence = 0.75f64;
+
     if let Some(lib) = &library {
-        let cand_fit = augment::refine_frame(screen, fit.roi, rows, cols, lib, fit.confidence >= 0.6);
-        let cand_user = augment::refine_frame(screen, rough, rows, cols, lib, true);
-        let s_fit = augment::frame_score(screen, cand_fit, rows, cols, lib, false);
-        let s_user = augment::frame_score(screen, cand_user, rows, cols, lib, false);
-        let s_raw = augment::frame_score(screen, rough, rows, cols, lib, false);
-        froi = if s_fit >= s_user && s_fit >= s_raw {
-            cand_fit
-        } else if s_user >= s_raw {
-            cand_user
-        } else {
-            rough
+        // 2. Build diverse (roi, rows, cols) hypotheses:
+        //    - adaptive lattice + adaptive grid
+        //    - user rough ROI + adaptive grid
+        //    - same-tile-size inference from previous cell_w/cell_h
+        //    - old (rows, cols) as just one competing hypothesis
+        //    - +-1 neighborhood around adaptive grid estimates
+        let mut rc_seeds: Vec<(usize, usize)> = vec![
+            (auto_grid.rows, auto_grid.cols),
+            (rough_grid.rows, rough_grid.cols),
+            (old_rows, old_cols),
+        ];
+        if ocw >= 12.0 && och >= 12.0 {
+            let est_r = (rough.h as f64 / och).round().max(1.0) as usize;
+            let est_c = (rough.w as f64 / ocw).round().max(1.0) as usize;
+            rc_seeds.push((est_r, est_c));
+        }
+
+        let mut rc_pool: Vec<(usize, usize)> = Vec::new();
+        let mut push_rc = |r: usize, c: usize| {
+            if r == 0 || c == 0 || r > 40 || c > 40 {
+                return;
+            }
+            let cw = rough.w as f64 / c as f64;
+            let ch = rough.h as f64 / r as f64;
+            if cw < 14.0 || ch < 14.0 {
+                return;
+            }
+            let aspect = (cw / ch).max(ch / cw);
+            if aspect > 2.2 {
+                return;
+            }
+            if !rc_pool.contains(&(r, c)) {
+                rc_pool.push((r, c));
+            }
         };
-    } else if fit.confidence < 0.5 {
-        froi = rough;
+        for &(r, c) in &rc_seeds {
+            push_rc(r, c);
+        }
+        for &(base_r, base_c) in &[(auto_grid.rows, auto_grid.cols), (rough_grid.rows, rough_grid.cols)] {
+            for dr in -1i32..=1 {
+                for dc in -1i32..=1 {
+                    let r = (base_r as i32 + dr).max(1) as usize;
+                    let c = (base_c as i32 + dc).max(1) as usize;
+                    push_rc(r, c);
+                }
+            }
+        }
+
+        // Coarse template-quality ranking over (roi, r, c) candidates
+        let mut ranked: Vec<(f64, Roi, usize, usize)> = Vec::new();
+        for &(r, c) in &rc_pool {
+            let mut rois_for_rc: Vec<Roi> = vec![rough];
+            if auto_roi != rough {
+                rois_for_rc.push(auto_roi);
+            }
+            let mut best_for_rc = (f64::NEG_INFINITY, rough);
+            for cand_roi in rois_for_rc {
+                let (q, _, _) = augment::frame_grid_quality(screen, cand_roi, r, c, lib, true);
+                if q > best_for_rc.0 {
+                    best_for_rc = (q, cand_roi);
+                }
+            }
+            if best_for_rc.0.is_finite() {
+                ranked.push((best_for_rc.0, best_for_rc.1, r, c));
+            }
+        }
+        ranked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        // 3. Refine ROI on the top candidate (rows, cols) hypotheses (only check #2/#3 when the
+        //    coarse winner isn't already a clear match), then choose the global best by full quality.
+        let refine_limit = if ranked.len() >= 2
+            && ranked[0].0 >= 0.55
+            && (ranked[0].0 - ranked[1].0) >= 0.15
+        {
+            1
+        } else {
+            ranked.len().min(3)
+        };
+        let mut best_full = (f64::NEG_INFINITY, auto_roi, auto_grid.rows, auto_grid.cols);
+        for &(_, seed_roi, r, c) in ranked.iter().take(refine_limit) {
+            let mut cand_rois = vec![seed_roi];
+            let kfit = fit_known_grid(screen, rough, r, c);
+            if kfit.confidence >= 0.45 && !cand_rois.contains(&kfit.roi) {
+                cand_rois.push(kfit.roi);
+            }
+            let refined_seed = augment::refine_frame(screen, seed_roi, r, c, lib, true);
+            if !cand_rois.contains(&refined_seed) {
+                cand_rois.push(refined_seed);
+            }
+            let fit_distinct = (kfit.roi.x - seed_roi.x).abs() > 3
+                || (kfit.roi.y - seed_roi.y).abs() > 3
+                || (kfit.roi.w - seed_roi.w).abs() > 3
+                || (kfit.roi.h - seed_roi.h).abs() > 3;
+            if kfit.confidence >= 0.45 && fit_distinct {
+                let refined_fit =
+                    augment::refine_frame(screen, kfit.roi, r, c, lib, kfit.confidence >= 0.6);
+                if !cand_rois.contains(&refined_fit) {
+                    cand_rois.push(refined_fit);
+                }
+            }
+            for cr in cand_rois {
+                let (q, _, _) = augment::frame_grid_quality(screen, cr, r, c, lib, false);
+                if q > best_full.0 {
+                    best_full = (q, cr, r, c);
+                }
+            }
+        }
+
+        if best_full.0.is_finite() {
+            froi = best_full.1;
+            new_rows = best_full.2;
+            new_cols = best_full.3;
+            confidence = (best_full.0 / 0.80).clamp(0.0, 1.0);
+        }
     }
+
     let new_roi = Roi {
         x: mon.x as i64 + froi.x,
         y: mon.y as i64 + froi.y,
         w: froi.w,
         h: froi.h,
     };
-    let (ncw, nch) = (froi.w as f64 / cols as f64, froi.h as f64 / rows as f64);
+    let (ncw, nch) = (froi.w as f64 / new_cols as f64, froi.h as f64 / new_rows as f64);
     let (fx, fy) = (ncw / ocw, nch / och);
 
-    let board = screen.crop(froi.x as usize, froi.y as usize, froi.w as usize, froi.h as usize);
+    let board = screen.crop(
+        froi.x.max(0) as usize,
+        froi.y.max(0) as usize,
+        froi.w.max(1) as usize,
+        froi.h.max(1) as usize,
+    );
     let mut rescaled_count = 0;
     let (mut tiles, mut known, mut avg_sim, mut updated_ids) = (0, 0, 0.0, Vec::new());
     if tdir.is_dir() {
-        rescaled_count = rescale_templates(&tdir, fx, fy)?;
+        if (fx - 1.0).abs() > 0.03 || (fy - 1.0).abs() > 0.03 {
+            rescaled_count = rescale_templates(&tdir, fx, fy)?;
+        }
         if let Some(lib) = &library {
-            let rs = augment::resample_templates(&board, rows, cols, lib, &tdir)?;
+            let rs = augment::resample_templates(&board, new_rows, new_cols, lib, &tdir)?;
             tiles = rs.tiles;
             known = rs.known;
             avg_sim = rs.avg_sim;
@@ -788,6 +949,8 @@ pub fn reaim_profile_roi(
     }
 
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    prof["board"]["rows"] = json!(new_rows);
+    prof["board"]["cols"] = json!(new_cols);
     prof["board"]["roi"] = json!({"x": new_roi.x, "y": new_roi.y, "width": new_roi.w, "height": new_roi.h});
     prof["board"]["cell_size"] = json!({"w": r2(ncw), "h": r2(nch)});
     prof["board"]["offset"] = json!({"x": new_roi.x, "y": new_roi.y});
@@ -797,7 +960,11 @@ pub fn reaim_profile_roi(
     Ok(ReaimResult {
         old_roi,
         new_roi,
-        confidence: fit.confidence,
+        old_rows,
+        old_cols,
+        new_rows,
+        new_cols,
+        confidence,
         fx,
         fy,
         rescaled_count,
@@ -1087,4 +1254,123 @@ pub fn rematch_saved_board(
     }
     save_board_snapshot(profile_path, board)?;
     Ok((matched, unmatched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draw_synthetic_board(rows: usize, cols: usize, cw: usize, ch: usize, mx: usize, my: usize) -> Image {
+        let w = cols * cw + 2 * mx;
+        let h = rows * ch + 2 * my;
+        let mut img = Image::new(w, h);
+        for px in img.data.chunks_exact_mut(3) {
+            px[0] = 20;
+            px[1] = 24;
+            px[2] = 32;
+        }
+        let palette: [[u8; 3]; 6] = [
+            [235, 65, 65],
+            [65, 215, 85],
+            [65, 135, 240],
+            [240, 200, 45],
+            [215, 75, 225],
+            [55, 220, 220],
+        ];
+        let rad = (cw.min(ch) as i32 * 40) / 100;
+        for r in 0..rows {
+            for c in 0..cols {
+                let id = (r * 3 + c * 5) % palette.len();
+                let col = palette[id];
+                let cx = (mx + c * cw + cw / 2) as i32;
+                let cy = (my + r * ch + ch / 2) as i32;
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        let m = dx.abs() + dy.abs();
+                        if m <= rad {
+                            let x = (cx + dx) as usize;
+                            let y = (cy + dy) as usize;
+                            let i = (y * w + x) * 3;
+                            // Distinct inner stripe per class so templates match uniquely
+                            let inner = if (id % 2 == 0 && dx.abs() <= rad / 4)
+                                || (id % 2 == 1 && dy.abs() <= rad / 4)
+                            {
+                                35i16
+                            } else {
+                                0
+                            };
+                            img.data[i] = (col[0] as i16 + inner).clamp(0, 255) as u8;
+                            img.data[i + 1] = (col[1] as i16 + inner).clamp(0, 255) as u8;
+                            img.data[i + 2] = (col[2] as i16 + inner).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    /// Profile modelled on an 8x10 board (48x48 tiles), then re-aimed onto a completely
+    /// different 6x12 board (40x40 tiles): `reaim_profile_roi` must automatically re-infer
+    /// `6x12` and update ROI without relying on the old `8x10` dimensions.
+    #[test]
+    fn reaim_infers_changed_rows_and_cols_from_templates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "llk_reaim_vargrid_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let profile_path = tmp.join("game_profile.json");
+        let templates_dir = tmp.join("templates");
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Model initial 8x10 board with 48x48 diamond tiles
+        let init_screen = draw_synthetic_board(8, 10, 48, 48, 30, 30);
+        let init_rough = Roi { x: 20, y: 20, w: 10 * 48 + 20, h: 8 * 48 + 20 };
+        let init_data = analyze_rough_roi_and_save(
+            &init_screen,
+            init_rough,
+            (0, 0),
+            &profile_path,
+            &templates_dir,
+        )
+        .unwrap();
+        assert_eq!((init_data.rows, init_data.cols), (8, 10));
+
+        // 2. Re-aim onto a DIFFERENT 6x12 board with 40x40 diamond tiles
+        let new_screen = draw_synthetic_board(6, 12, 40, 40, 36, 28);
+        let new_rough = Roi { x: 28, y: 20, w: 12 * 40 + 16, h: 6 * 40 + 16 };
+        let mon = Monitor {
+            index: 1,
+            device: "test".into(),
+            x: 0,
+            y: 0,
+            w: new_screen.w as u32,
+            h: new_screen.h as u32,
+            scale_percent: 100,
+            primary: true,
+        };
+        let res = reaim_profile_roi(&new_screen, &mon, new_rough, &profile_path, &templates_dir).unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!((res.old_rows, res.old_cols), (8, 10));
+        assert_eq!(
+            (res.new_rows, res.new_cols),
+            (6, 12),
+            "expected reaim to infer 6x12, got {}x{} (roi={:?})",
+            res.new_rows,
+            res.new_cols,
+            res.new_roi
+        );
+        assert!(
+            (res.new_roi.w - (12 * 40) as i64).abs() <= 14,
+            "unexpected roi width: {:?}",
+            res.new_roi
+        );
+        assert!(
+            (res.new_roi.h - (6 * 40) as i64).abs() <= 14,
+            "unexpected roi height: {:?}",
+            res.new_roi
+        );
+    }
 }
