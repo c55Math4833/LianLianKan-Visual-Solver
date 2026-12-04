@@ -144,6 +144,33 @@ pub fn select_roi_with_grid(
     initial: Option<Roi>,
     grid: Option<(usize, usize)>,
 ) -> Result<Option<Roi>> {
+    select_roi_core(img, title, place, initial, grid, false)
+        .map(|opt| opt.map(|(roi, _)| roi))
+}
+
+/// Interactive ROI selector with live cyan grid lines where the user can adjust rows (`W`/`S`)
+/// and cols (`D`/`A`) on the fly before confirming with `Enter`.
+#[allow(dead_code)]
+pub fn select_roi_interactive_grid(
+    img: &Image,
+    title: &str,
+    place: &Placement,
+    initial: Option<Roi>,
+    initial_grid: (usize, usize),
+) -> Result<Option<(Roi, (usize, usize))>> {
+    let g = (initial_grid.0.clamp(1, 40), initial_grid.1.clamp(1, 40));
+    select_roi_core(img, title, place, initial, Some(g), true)
+        .map(|opt| opt.map(|(roi, og)| (roi, og.unwrap_or(g))))
+}
+
+fn select_roi_core(
+    img: &Image,
+    title: &str,
+    place: &Placement,
+    initial: Option<Roi>,
+    mut grid: Option<(usize, usize)>,
+    allow_grid_edit: bool,
+) -> Result<Option<(Roi, Option<(usize, usize)>)>> {
     let (ww, wh) = place.size;
     let shown = if (img.w, img.h) == (ww, wh) { img.clone() } else { resize(img, ww, wh) };
     let base = to_u32(&shown);
@@ -293,6 +320,27 @@ pub fn select_roi_with_grid(
                 dirty = true;
             }
         }
+        // Interactive grid adjustment: W/S = rows +-1, D/A = cols +-1
+        if allow_grid_edit {
+            if let Some((ref mut gr, ref mut gc)) = grid {
+                let (old_r, old_c) = (*gr, *gc);
+                if window.is_key_pressed(Key::W, KeyRepeat::Yes) {
+                    *gr = (*gr + 1).min(40);
+                }
+                if window.is_key_pressed(Key::S, KeyRepeat::Yes) {
+                    *gr = gr.saturating_sub(1).max(1);
+                }
+                if window.is_key_pressed(Key::D, KeyRepeat::Yes) {
+                    *gc = (*gc + 1).min(40);
+                }
+                if window.is_key_pressed(Key::A, KeyRepeat::Yes) {
+                    *gc = gc.saturating_sub(1).max(1);
+                }
+                if (*gr, *gc) != (old_r, old_c) {
+                    dirty = true;
+                }
+            }
+        }
         if (window.is_key_pressed(Key::Enter, KeyRepeat::No) || window.is_key_pressed(Key::Space, KeyRepeat::No))
             && sel.map(|r| r.2 - r.0 > 4 && r.3 - r.1 > 4).unwrap_or(false)
         {
@@ -302,7 +350,7 @@ pub fn select_roi_with_grid(
             let y0 = (r.1 as f64 * sy).round() as i64;
             let x1 = (r.2 as f64 * sx).round() as i64;
             let y1 = (r.3 as f64 * sy).round() as i64;
-            return Ok(Some(Roi { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }));
+            return Ok(Some((Roi { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, grid)));
         }
         if dirty {
             buf.copy_from_slice(&base);

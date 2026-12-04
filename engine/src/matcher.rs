@@ -73,6 +73,24 @@ fn mean_norm(v: &[f32]) -> (f32, f32) {
     (mean, ss.sqrt())
 }
 
+/// Minimum / maximum contrast ratio (`cell_norm / template_norm`) and maximum mean RGB
+/// brightness offset allowed for a tile match. Prevents low-contrast or dark/bright complex
+/// background textures from falsely scoring high on scale-invariant NCC.
+const MATCH_MIN_NORM_RATIO: f32 = 0.45;
+const MATCH_MAX_NORM_RATIO: f32 = 2.20;
+const MATCH_MAX_MEAN_DIFF: f32 = 65.0;
+
+#[inline]
+fn appearance_compatible(cell_mean: f32, cell_norm: f32, tpl_mean: f32, tpl_norm: f32) -> bool {
+    if tpl_norm < 1e-4 {
+        return false;
+    }
+    let ratio = cell_norm / tpl_norm;
+    ratio >= MATCH_MIN_NORM_RATIO
+        && ratio <= MATCH_MAX_NORM_RATIO
+        && (cell_mean - tpl_mean).abs() <= MATCH_MAX_MEAN_DIFF
+}
+
 /// Colour-aware normalised cross-correlation: ONE scalar mean over all R,G,B values, so
 /// the offsets between channels (the colour of the tile) stay part of the signal.
 /// A yellow moon and a grey moon therefore no longer look alike.
@@ -370,7 +388,9 @@ impl Matcher {
             .templates
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.id > 0 && t.core_norm >= 1e-4)
+            .filter(|(_, t)| {
+                t.id > 0 && appearance_compatible(c_mean, c_norm, t.core_mean, t.core_norm)
+            })
             .map(|(i, t)| (i, ncc(&core0, c_mean, c_norm, &t.core, t.core_mean, t.core_norm)))
             .collect();
         coarse.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
@@ -400,6 +420,9 @@ impl Matcher {
                     }
                     let patch = core_patch(&cell_rgb, wu, hu, m, dx, dy);
                     let (pm, pn) = mean_norm(&patch);
+                    if !appearance_compatible(pm, pn, t.core_mean, t.core_norm) {
+                        continue;
+                    }
                     let s = ncc(&patch, pm, pn, &t.core, t.core_mean, t.core_norm);
                     if s > score {
                         score = s;
@@ -1036,5 +1059,33 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_dark_low_contrast_background_not_matched_as_tile() {
+        let mut matcher = Matcher::new(MatcherConfig::default());
+        // Bright, high-contrast tile template (id = 7)
+        let mut tile = RgbaImage::new(32, 32);
+        // Dark, low-contrast textured background with the exact same spatial gradient
+        // (would score NCC = 1.0 without brightness/contrast guardrails!)
+        let mut bg = RgbaImage::new(32, 32);
+        for y in 0..32 {
+            for x in 0..32 {
+                let v = if x < 16 { 240u8 } else { 80u8 };
+                let g = if y < 16 { 220u8 } else { 100u8 };
+                tile.put_pixel(x, y, image::Rgba([v, g, 180, 255]));
+
+                // Dark background texture with the exact same spatial pattern (colour_std ~27 > 15,
+                // so it is not flat EMPTY, and pure NCC would be ~1.0 without appearance checks)
+                let bv = if x < 16 { 95u8 } else { 25u8 };
+                let bgv = if y < 16 { 85u8 } else { 25u8 };
+                let bb = if x < 16 { 55u8 } else { 25u8 };
+                bg.put_pixel(x, y, image::Rgba([bv, bgv, bb, 255]));
+            }
+        }
+        matcher.add_template(7, "7", &DynamicImage::ImageRgba8(tile));
+
+        let (id, _) = matcher.match_cell(&DynamicImage::ImageRgba8(bg));
+        assert_eq!(id, UNKNOWN, "dark low-contrast background must not match bright tile #7");
     }
 }

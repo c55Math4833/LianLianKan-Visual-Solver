@@ -562,6 +562,202 @@ fn fit_axis(profile: &[f64], origin: f64, rough_start: f64, n: usize, p_lo: f64,
     (best2.0, best2.1, best2.2 / (n + 1) as f64)
 }
 
+/// Assisted boundary snap for manual ROI selection: given the user's drawn `user_roi` and
+/// `(rows, cols)`, gently snaps all 4 edges to the strongest grid boundaries strictly within
+/// `±0.5 cell` of the user's selection (never shifts more than half a cell and never changes
+/// `rows`/`cols`). Combines Sobel gradient peaks with cross-line color variance valleys so it
+/// assists both square-bordered and diamond/borderless tiles.
+#[allow(dead_code)]
+pub fn snap_roi_within_half_cell(img: &Image, user_roi: Roi, rows: usize, cols: usize) -> Roi {
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let (iw, ih) = (img.w as i64, img.h as i64);
+    let cw = (user_roi.w as f64 / cols as f64).max(4.0);
+    let ch = (user_roi.h as f64 / rows as f64).max(4.0);
+
+    let max_dx = (0.5 * cw).floor().max(1.0);
+    let max_dy = (0.5 * ch).floor().max(1.0);
+    let pad_x = (max_dx.ceil() as i64) + 2;
+    let pad_y = (max_dy.ceil() as i64) + 2;
+
+    let wx0 = (user_roi.x - pad_x).max(0);
+    let wy0 = (user_roi.y - pad_y).max(0);
+    let wx1 = (user_roi.x + user_roi.w + pad_x).min(iw);
+    let wy1 = (user_roi.y + user_roi.h + pad_y).min(ih);
+    if wx1 <= wx0 + 4 || wy1 <= wy0 + 4 {
+        return user_roi;
+    }
+
+    let sub = img.crop(wx0 as usize, wy0 as usize, (wx1 - wx0) as usize, (wy1 - wy0) as usize);
+    let (w, h) = (sub.w, sub.h);
+    let g = gray(&sub);
+    let gx = sobel(&g, w, h, true);
+    let gy = sobel(&g, w, h, false);
+
+    // Measure vertical lines over the user's Y span and horizontal lines over the user's X span
+    let (ry0, ry1) = (
+        ((user_roi.y - wy0).max(0) as usize).min(h),
+        ((user_roi.y + user_roi.h - wy0).max(0) as usize).min(h),
+    );
+    let (rx0, rx1) = (
+        ((user_roi.x - wx0).max(0) as usize).min(w),
+        ((user_roi.x + user_roi.w - wx0).max(0) as usize).min(w),
+    );
+    let mut px = vec![0.0; w];
+    let mut py = vec![0.0; h];
+    let mut col_sum = vec![[0.0f64; 3]; w];
+    let mut col_sq = vec![[0.0f64; 3]; w];
+    let mut row_sum = vec![[0.0f64; 3]; h];
+    let mut row_sq = vec![[0.0f64; 3]; h];
+
+    let ry_len = (ry1 - ry0).max(1) as f64;
+    let rx_len = (rx1 - rx0).max(1) as f64;
+    for y in ry0..ry1 {
+        for x in 0..w {
+            px[x] += gx[y * w + x].abs();
+            let rgb = sub.get(x, y);
+            for ch_i in 0..3 {
+                let v = rgb[ch_i] as f64;
+                col_sum[x][ch_i] += v;
+                col_sq[x][ch_i] += v * v;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in rx0..rx1 {
+            py[y] += gy[y * w + x].abs();
+            let rgb = sub.get(x, y);
+            for ch_i in 0..3 {
+                let v = rgb[ch_i] as f64;
+                row_sum[y][ch_i] += v;
+                row_sq[y][ch_i] += v * v;
+            }
+        }
+    }
+    px.iter_mut().for_each(|v| *v /= ry_len);
+    py.iter_mut().for_each(|v| *v /= rx_len);
+
+    let to_std = |sums: &[[f64; 3]], sqs: &[[f64; 3]], len: f64| -> Vec<f64> {
+        sums.iter()
+            .zip(sqs)
+            .map(|(s, q)| {
+                let mut tot = 0.0;
+                for ch_i in 0..3 {
+                    let m = s[ch_i] / len;
+                    tot += (q[ch_i] / len - m * m).max(0.0).sqrt();
+                }
+                tot / 3.0
+            })
+            .collect()
+    };
+    let vx = to_std(&col_sum, &col_sq, ry_len);
+    let vy = to_std(&row_sum, &row_sq, rx_len);
+
+    // Combined boundary score in [0, 1]: low cross-line color variance is universal for both
+    // square borders (uniform frame) and diamond/borderless tiles (uniform background gap),
+    // boosted by sharp edge gradients where a square border exists.
+    let combine_boundary = |grad: &[f64], var: &[f64]| -> Vec<f64> {
+        let gmax = grad.iter().cloned().fold(0.0f64, f64::max).max(1e-6);
+        let vmax = var.iter().cloned().fold(0.0f64, f64::max).max(1e-6);
+        grad.iter()
+            .zip(var)
+            .map(|(&gv, &vv)| {
+                let inv_var = (1.0 - (vv / vmax)).max(0.0);
+                inv_var * (0.70 + 0.30 * (gv / gmax))
+            })
+            .collect()
+    };
+    let bx = combine_boundary(&px, &vx);
+    let by = combine_boundary(&py, &vy);
+
+    let snap_axis = |score_line: &[f64], u0: f64, u1: f64, n: usize, max_shift: f64| -> (f64, f64) {
+        let at = |pos: f64| -> f64 {
+            let i = pos.round() as i64;
+            let mut m = 0.0f64;
+            for d in -1..=1 {
+                let j = i + d;
+                if j >= 0 && (j as usize) < score_line.len() {
+                    m = m.max(score_line[j as usize]);
+                }
+            }
+            m
+        };
+        let eval = |s0: f64, s1: f64| -> f64 {
+            let p = (s1 - s0) / n as f64;
+            if p < 4.0 {
+                return f64::NEG_INFINITY;
+            }
+            let sum: f64 = (0..=n).map(|k| at(s0 + k as f64 * p)).sum();
+            let avg = sum / (n + 1) as f64;
+            // Gentle tie-breaker towards the user's original edges when scores are flat
+            let disp = ((s0 - u0).abs() + (s1 - u1).abs()) / (2.0 * max_shift.max(1.0));
+            avg - 0.03 * disp
+        };
+
+        let mut best = (u0, u1, eval(u0, u1));
+        let step_coarse = if max_shift > 14.0 { 1.0 } else { 0.5 };
+        let mut d0 = -max_shift;
+        while d0 <= max_shift + 1e-6 {
+            let s0 = u0 + d0;
+            let mut d1 = -max_shift;
+            while d1 <= max_shift + 1e-6 {
+                let s1 = u1 + d1;
+                let sc = eval(s0, s1);
+                if sc > best.2 {
+                    best = (s0, s1, sc);
+                }
+                d1 += step_coarse;
+            }
+            d0 += step_coarse;
+        }
+        // Fine 0.25px refinement around the coarse optimum (strictly clamped to +-max_shift)
+        let (b0, b1, _) = best;
+        let mut best2 = best;
+        let mut f0 = -1.0;
+        while f0 <= 1.0 + 1e-6 {
+            let s0 = (b0 + f0).clamp(u0 - max_shift, u0 + max_shift);
+            let mut f1 = -1.0;
+            while f1 <= 1.0 + 1e-6 {
+                let s1 = (b1 + f1).clamp(u1 - max_shift, u1 + max_shift);
+                let sc = eval(s0, s1);
+                if sc > best2.2 {
+                    best2 = (s0, s1, sc);
+                }
+                f1 += 0.25;
+            }
+            f0 += 0.25;
+        }
+        (best2.0, best2.1)
+    };
+
+    let (sx0, sx1) = snap_axis(
+        &bx,
+        (user_roi.x - wx0) as f64,
+        (user_roi.x + user_roi.w - wx0) as f64,
+        cols,
+        max_dx,
+    );
+    let (sy0, sy1) = snap_axis(
+        &by,
+        (user_roi.y - wy0) as f64,
+        (user_roi.y + user_roi.h - wy0) as f64,
+        rows,
+        max_dy,
+    );
+
+    let nx0 = pyround(wx0 as f64 + sx0).clamp(0, iw - 2);
+    let ny0 = pyround(wy0 as f64 + sy0).clamp(0, ih - 2);
+    let nx1 = pyround(wx0 as f64 + sx1).clamp(nx0 + 2, iw);
+    let ny1 = pyround(wy0 as f64 + sy1).clamp(ny0 + 2, ih);
+
+    Roi {
+        x: nx0,
+        y: ny0,
+        w: nx1 - nx0,
+        h: ny1 - ny0,
+    }
+}
+
 /// Re-find the board frame when rows/cols are KNOWN (e.g. the game window was scaled):
 /// the user's rough rectangle (at most ~1 tile larger/smaller than the board) only seeds the
 /// search; position and cell size are fitted to the image's grid lines.
@@ -741,6 +937,33 @@ mod tests {
             "y phase shifted: got {}, expected ~{}",
             refined.y,
             my
+        );
+
+        // Also test assisted half-cell snap when user's manual selection has ~6-8px jitter
+        let jittered = Roi {
+            x: mx as i64 + 7,
+            y: my as i64 - 6,
+            w: (cols * cw) as i64 - 13,
+            h: (rows * ch) as i64 + 11,
+        };
+        let snapped = snap_roi_within_half_cell(&img, jittered, rows, cols);
+        // Strictly within +-0.5 cell of user's selection
+        assert!((snapped.x - jittered.x).abs() <= (cw / 2) as i64);
+        assert!((snapped.y - jittered.y).abs() <= (ch / 2) as i64);
+        // Snapped back onto the true diamond board boundaries (8px empty gap between diamonds)
+        assert!(
+            (snapped.x - mx as i64).abs() <= 5 && (snapped.y - my as i64).abs() <= 5,
+            "snap pos off: {:?} vs ({}, {})",
+            snapped,
+            mx,
+            my
+        );
+        assert!(
+            (snapped.w - (cols * cw) as i64).abs() <= 6 && (snapped.h - (rows * ch) as i64).abs() <= 6,
+            "snap size off: {:?} vs ({}x{})",
+            snapped,
+            cols * cw,
+            rows * ch
         );
     }
 }

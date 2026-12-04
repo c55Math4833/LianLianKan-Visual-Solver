@@ -1,7 +1,10 @@
 //! High-level Studio workflows for the native GUI (no CLI prompts, no HTML/HTTP server).
 
 use crate::augment::{self, load_library, prep, resolve, Summary};
-use crate::calibrate::{estimate_adaptive_grid, fit_known_grid, refine_board_roi, slice_cells, Roi};
+use crate::calibrate::{
+    estimate_adaptive_grid, fit_known_grid, refine_board_roi, slice_cells,
+    snap_roi_within_half_cell, Roi,
+};
 use crate::capture::{self, Monitor};
 use crate::cluster::{agglomerative, cluster_tiles, similarity, Linkage, Prepared};
 use crate::export::png_bytes;
@@ -194,6 +197,24 @@ pub fn select_roi_on_monitor_with_grid(
     Ok(roi.map(|r| (screen, r)))
 }
 
+/// Capture the chosen monitor and open the interactive grid ROI selector (`W/S` rows, `A/D` cols).
+pub fn select_roi_on_monitor_interactive(
+    mon: &Monitor,
+    initial: Option<Roi>,
+    initial_grid: (usize, usize),
+) -> Result<Option<(Image, Roi, (usize, usize))>> {
+    let screen = capture::capture_rect(mon.x, mon.y, mon.w, mon.h)?;
+    let place = Placement {
+        at: Some((mon.x as isize, mon.y as isize)),
+        size: (mon.w as usize, mon.h as usize),
+        borderless: true,
+    };
+    let title = "LianLianKan 精準框選 — 拖曳框選棋盤，W/S 調列、A/D 調欄、方向鍵微調，Enter 確認";
+    let res = select::select_roi_interactive_grid(&screen, title, &place, initial, initial_grid)?
+        .filter(|(r, _)| r.w > 20 && r.h > 20);
+    Ok(res.map(|(r, g)| (screen, r, g)))
+}
+
 /// Remove existing modeling artifacts: profile JSON, templates directory, and `.llk_boards/` cache.
 pub fn clear_modeling_data(profile_path: &Path, templates_dir: &Path) -> Result<()> {
     if profile_path.is_file() {
@@ -255,6 +276,33 @@ pub fn analyze_rough_roi_and_save(
         h: local_roi.h,
     };
     analyze_board_and_save(&board, profile_roi, profile_path, templates_dir)
+}
+
+/// Assisted manual modeling: gently snaps the user's ROI strictly within `±0.5 cell` for the
+/// chosen `(rows, cols)`, crops, slices, clusters, and saves the profile.
+pub fn analyze_manual_roi_and_save(
+    full_img: &Image,
+    user_roi: Roi,
+    rows: usize,
+    cols: usize,
+    screen_offset: (i64, i64),
+    profile_path: &Path,
+    templates_dir: &Path,
+) -> Result<BoardEditorData> {
+    let local_roi = snap_roi_within_half_cell(full_img, user_roi, rows, cols);
+    let board = full_img.crop(
+        local_roi.x as usize,
+        local_roi.y as usize,
+        local_roi.w as usize,
+        local_roi.h as usize,
+    );
+    let profile_roi = Roi {
+        x: screen_offset.0 + local_roi.x,
+        y: screen_offset.1 + local_roi.y,
+        w: local_roi.w,
+        h: local_roi.h,
+    };
+    analyze_board_with_grid_and_save(&board, profile_roi, rows, cols, profile_path, templates_dir)
 }
 
 /// Analyze an already-cropped board image using automatic grid estimation, write
@@ -506,20 +554,218 @@ pub fn load_profile_for_editor(profile_path: &Path, templates_dir: &Path) -> Res
     })
 }
 
-/// Add new objects from another board screenshot to an existing profile & templates folder.
-/// If `update_roi_offset` is `Some((mon_x, mon_y))`, also updates `board.rows/cols/roi/cell_size/offset`
-/// to the newly selected board while preserving all existing template IDs.
-pub fn augment_board_and_save(
-    full_img: &Image,
-    rough_roi: Roi,
-    update_roi_offset: Option<(i64, i64)>,
+/// Re-slice an already-cropped board image with explicit `(rows, cols)` while PRESERVING
+/// all existing templates in `game_profile.json` (used when reslicing a board in a multi-board
+/// project so templates from other boards are never wiped).
+pub fn reslice_board_preserving_library(
+    board: &Image,
+    profile_roi: Roi,
+    rows: usize,
+    cols: usize,
+    update_roi: bool,
     profile_path: &Path,
     templates_dir: &Path,
 ) -> Result<(BoardEditorData, Summary)> {
     const KNOWN_SIM: f64 = 0.80;
     const NEW_CLUSTER_DIST: f64 = 0.25;
 
-    let local_roi = refine_board_roi(full_img, rough_roi);
+    let rows = rows.max(1);
+    let cols = cols.max(1);
+    let cell_w = board.w as f64 / cols as f64;
+    let cell_h = board.h as f64 / rows as f64;
+
+    let mut profile_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(profile_path)
+            .with_context(|| format!("無法讀取設定檔 {:?}", profile_path))?,
+    )?;
+    let profile_dir = std::fs::canonicalize(profile_path)
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut tdir = templates_dir.to_path_buf();
+    if !tdir.is_dir() {
+        if let Some(alt) = profile_json["matcher"]["template_dir"].as_str() {
+            tdir = profile_dir.join(alt);
+        }
+    }
+
+    let (library, max_id) = load_library(&profile_json, &profile_dir, &tdir)?;
+    let board_roi = Roi { x: 0, y: 0, w: board.w as i64, h: board.h as i64 };
+    let classified = classify_cells(slice_cells(board, board_roi, rows, cols));
+    let tile_idx: Vec<usize> = (0..classified.len())
+        .filter(|&i| classified[i].ty == CellType::Matchable)
+        .collect();
+
+    let mut kinds: Vec<CellKind> = classified
+        .iter()
+        .map(|c| match c.ty {
+            CellType::Obstacle => CellKind::Obstacle,
+            CellType::Matchable => CellKind::Matchable,
+            CellType::Empty | CellType::Flat => CellKind::Empty,
+        })
+        .collect();
+    let mut assigned: Vec<i64> = vec![0; classified.len()];
+    let mut unmatched: Vec<usize> = Vec::new();
+
+    for &i in &tile_idx {
+        let p = prep(&classified[i].cell.image);
+        let (mut best_id, mut best_sim, mut best_kind) = (0i64, -1.0f64, "");
+        for e in &library {
+            for lp in &e.prepared {
+                let s = similarity(&p, lp);
+                if s > best_sim {
+                    best_sim = s;
+                    best_id = e.id;
+                    best_kind = &e.kind;
+                }
+            }
+        }
+        if best_sim >= KNOWN_SIM {
+            if best_kind == "obstacle" {
+                kinds[i] = CellKind::Obstacle;
+                assigned[i] = -1;
+            } else {
+                assigned[i] = best_id;
+            }
+        } else {
+            unmatched.push(i);
+        }
+    }
+
+    struct Group {
+        members: Vec<usize>,
+        medoid: usize,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    if !unmatched.is_empty() {
+        let prepared: Vec<Prepared> = unmatched.iter().map(|&i| prep(&classified[i].cell.image)).collect();
+        let n = unmatched.len();
+        let mut dist = vec![vec![0.0f64; n]; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = (1.0 - similarity(&prepared[i], &prepared[j])).max(0.0);
+                dist[i][j] = d;
+                dist[j][i] = d;
+            }
+        }
+        let labels = agglomerative(&dist, NEW_CLUSTER_DIST, Linkage::Average);
+        let mut uniq = labels.clone();
+        uniq.sort();
+        uniq.dedup();
+        for l in uniq {
+            let idx: Vec<usize> = (0..n).filter(|&i| labels[i] == l).collect();
+            let mut best = (f64::INFINITY, idx[0]);
+            for &i in &idx {
+                let s: f64 = idx.iter().map(|&j| dist[i][j]).sum();
+                if s < best.0 {
+                    best = (s, i);
+                }
+            }
+            groups.push(Group {
+                members: idx.iter().map(|&k| unmatched[k]).collect(),
+                medoid: unmatched[best.1],
+            });
+        }
+        groups.sort_by_key(|g| std::cmp::Reverse(g.members.len()));
+    }
+
+    std::fs::create_dir_all(&tdir)?;
+    let tdir_str = tdir.to_string_lossy().replace('\\', "/");
+    let mut new_ids = Vec::new();
+    let mut new_counts = Vec::new();
+    let mut next_id = max_id + 1;
+    for g in &groups {
+        let nid = next_id;
+        next_id += 1;
+        let tpl = resize(&classified[g.medoid].cell.image, 45, 45);
+        let file = format!("{}/{}.png", tdir_str.trim_end_matches('/'), nid);
+        save_png(Path::new(&file), &tpl)?;
+        profile_json["tile_mapping"]
+            .as_array_mut()
+            .context("profile 缺少 tile_mapping")?
+            .push(json!({"id": nid, "type": "matchable", "file": file}));
+        for &m in &g.members {
+            assigned[m] = nid;
+        }
+        new_ids.push(nid);
+        new_counts.push(g.members.len());
+    }
+    if update_roi {
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        profile_json["board"]["rows"] = json!(rows);
+        profile_json["board"]["cols"] = json!(cols);
+        profile_json["board"]["roi"] = json!({
+            "x": profile_roi.x,
+            "y": profile_roi.y,
+            "width": profile_roi.w,
+            "height": profile_roi.h
+        });
+        profile_json["board"]["cell_size"] = json!({
+            "w": r2(cell_w),
+            "h": r2(cell_h)
+        });
+        profile_json["board"]["offset"] = json!({"x": profile_roi.x, "y": profile_roi.y});
+    }
+    std::fs::write(profile_path, serde_json::to_string_pretty(&profile_json)?)?;
+
+    let mut editor_data = load_profile_for_editor(profile_path, &tdir)?;
+    editor_data.rows = rows;
+    editor_data.cols = cols;
+    editor_data.augment_mode = !update_roi;
+    editor_data.board_image = Some(board.clone());
+    editor_data.cells = classified
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let id = match kinds[i] {
+                CellKind::Matchable => assigned[i],
+                CellKind::Obstacle => -1,
+                CellKind::Empty => 0,
+            };
+            EditorCell {
+                row: c.cell.row,
+                col: c.cell.col,
+                orig_kind: kinds[i],
+                orig_id: id,
+                kind: kinds[i],
+                id,
+                edited: false,
+                image: c.cell.image.clone(),
+            }
+        })
+        .collect();
+
+    let summary = Summary {
+        rows,
+        cols,
+        tiles: tile_idx.len(),
+        known: tile_idx.len() - unmatched.len(),
+        new_ids,
+        new_counts,
+    };
+    Ok((editor_data, summary))
+}
+
+/// Add new objects from another board screenshot to an existing profile & templates folder.
+/// If `update_roi_offset` is `Some((mon_x, mon_y))`, also updates `board.rows/cols/roi/cell_size/offset`
+/// to the newly selected board while preserving all existing template IDs.
+/// If `manual_grid` is `Some((rows, cols))`, uses `snap_roi_within_half_cell` instead of full
+/// automatic `refine_board_roi` + `estimate_adaptive_grid`.
+pub fn augment_board_and_save(
+    full_img: &Image,
+    rough_roi: Roi,
+    update_roi_offset: Option<(i64, i64)>,
+    manual_grid: Option<(usize, usize)>,
+    profile_path: &Path,
+    templates_dir: &Path,
+) -> Result<(BoardEditorData, Summary)> {
+    const KNOWN_SIM: f64 = 0.80;
+    const NEW_CLUSTER_DIST: f64 = 0.25;
+
+    let local_roi = match manual_grid {
+        Some((r, c)) => snap_roi_within_half_cell(full_img, rough_roi, r, c),
+        None => refine_board_roi(full_img, rough_roi),
+    };
     let board = full_img.crop(
         local_roi.x as usize,
         local_roi.y as usize,
@@ -543,7 +789,21 @@ pub fn augment_board_and_save(
     }
 
     let (library, max_id) = load_library(&profile_json, &profile_dir, &tdir)?;
-    let grid = estimate_adaptive_grid(&board);
+    let grid = match manual_grid {
+        Some((r, c)) => {
+            let r = r.max(1);
+            let c = c.max(1);
+            crate::calibrate::GridInfo {
+                rows: r,
+                cols: c,
+                cell_w: board.w as f64 / c as f64,
+                cell_h: board.h as f64 / r as f64,
+                pitch_x: board.w as f64 / c as f64,
+                pitch_y: board.h as f64 / r as f64,
+            }
+        }
+        None => estimate_adaptive_grid(&board),
+    };
     let roi = Roi { x: 0, y: 0, w: board.w as i64, h: board.h as i64 };
     let classified = classify_cells(slice_cells(&board, roi, grid.rows, grid.cols));
     let tile_idx: Vec<usize> = (0..classified.len())

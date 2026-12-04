@@ -114,6 +114,26 @@ pub fn show(app: &mut LianLianKanApp, ctx: &egui::Context, ui: &mut egui::Ui) {
                     app.start_studio_reaim();
                 }
 
+                ui.separator();
+
+                ui.checkbox(&mut app.auto_align_roi, "自動偵測格線")
+                    .on_hover_text(
+                        "勾選：自動偵測棋盤邊界與格數（適合一般滿盤）。\n取消勾選：依右側指定的格線數量顯示青色輔助格線（框選時亦可用 W/S 調列、A/D 調欄、方向鍵微調），確認後僅在 ±半格範圍內輔助對齊邊緣。",
+                    );
+                if !app.auto_align_roi {
+                    ui.add(
+                        egui::DragValue::new(&mut app.manual_grid_rows)
+                            .range(1..=40)
+                            .prefix("列 "),
+                    );
+                    ui.label("×");
+                    ui.add(
+                        egui::DragValue::new(&mut app.manual_grid_cols)
+                            .range(1..=40)
+                            .prefix("欄 "),
+                    );
+                }
+
                 if busy {
                     ui.spinner();
                     ui.label(RichText::new("請在框選視窗操作（Enter 確認 / Esc 取消）…").color(Color32::from_rgb(227, 179, 65)));

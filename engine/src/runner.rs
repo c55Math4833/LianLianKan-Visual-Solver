@@ -4,7 +4,7 @@ use crate::{
     Controller, GameProfile, Matcher, MatcherConfig, Point, Solver, SolverConfig,
 };
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -287,6 +287,9 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
     let mut total_moves = 0usize;
     let start_time = Instant::now();
     let mut failed_pairs: HashSet<(Point, Point)> = HashSet::new();
+    let mut pair_fail_counts: HashMap<(Point, Point), u8> = HashMap::new();
+    let mut stuck_logged = false;
+    let pair_key = |a: Point, b: Point| if a <= b { (a, b) } else { (b, a) };
     let mut last_signature: Vec<i32> = Vec::new();
     let mut last_unknown_report: Vec<Point> = Vec::new();
     let mut last_move: Option<(Point, Point, i32)> = None;
@@ -359,6 +362,8 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
 
         if board.cells != last_signature {
             failed_pairs.clear();
+            pair_fail_counts.clear();
+            stuck_logged = false;
             last_signature = board.cells.clone();
         }
 
@@ -403,7 +408,7 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
         let mut best_match = solver
             .find_all_matches(&board)
             .into_iter()
-            .find(|c| !failed_pairs.contains(&(c.p1, c.p2)));
+            .find(|c| !failed_pairs.contains(&pair_key(c.p1, c.p2)));
 
         if best_match.is_none() && profile.rules.ignore_obstacles_when_stuck {
             let relaxed = board.without_obstacles();
@@ -411,7 +416,7 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                 best_match = solver
                     .find_all_matches(&relaxed)
                     .into_iter()
-                    .find(|c| !failed_pairs.contains(&(c.p1, c.p2)));
+                    .find(|c| !failed_pairs.contains(&pair_key(c.p1, c.p2)));
                 if let Some(m) = &best_match {
                     send_log(format!(
                         "[Fallback] 無一般解，嘗試忽略障礙物: {} <-> {} (Tile #{})",
@@ -426,7 +431,7 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                 best_match = solver
                     .find_all_matches(&relaxed_unk)
                     .into_iter()
-                    .find(|c| !failed_pairs.contains(&(c.p1, c.p2)));
+                    .find(|c| !failed_pairs.contains(&pair_key(c.p1, c.p2)));
                 if let Some(m) = &best_match {
                     send_log(format!(
                         "[Fallback] 無一般解，嘗試穿過未知格 (?): {} <-> {} (Tile #{})",
@@ -491,7 +496,9 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                     "[Recheck] {} <-> {} 已非 Tile #{}，略過並重新掃描",
                     m.p1, m.p2, m.tile_id
                 ));
-                failed_pairs.insert((m.p1, m.p2));
+                let key = pair_key(m.p1, m.p2);
+                *pair_fail_counts.entry(key).or_insert(0) += 1;
+                failed_pairs.insert(key);
                 prev_roi_img = Some(roi_img);
                 sleep(Duration::from_millis(60));
                 continue;
@@ -546,7 +553,9 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                                 "[驗證逾時] {} <-> {} 未消除，略過此配對並重掃",
                                 m.p1, m.p2
                             ));
-                            failed_pairs.insert((m.p1, m.p2));
+                            let key = pair_key(m.p1, m.p2);
+                            *pair_fail_counts.entry(key).or_insert(0) += 1;
+                            failed_pairs.insert(key);
                             if profile.matcher.auto_adapt {
                                 // Track failures on adapted templates (reverse index order if pruning)
                                 let mut idxs: Vec<usize> = matched_tpl_indices
@@ -568,7 +577,9 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                         }
                         Err(e) => {
                             send_log(format!("[點擊錯誤] {:?}", e));
-                            failed_pairs.insert((m.p1, m.p2));
+                            let key = pair_key(m.p1, m.p2);
+                            *pair_fail_counts.entry(key).or_insert(0) += 1;
+                            failed_pairs.insert(key);
                         }
                     }
                 } else {
@@ -580,8 +591,20 @@ pub fn run_solver_loop(opts: RunOptions, ctrl: EngineControl, tx: Sender<EngineE
                 sleep(Duration::from_millis(opts.move_delay_ms));
             }
             None => {
-                send_log(format!("[Engine] 找不到合法連線（剩餘 {} 格），等待畫面變化…", remaining));
-                failed_pairs.clear();
+                // Allow at most 1 retry per pair on an unchanged board (for transient animations);
+                // pairs that already failed >= 2 times stay locked out until the board changes.
+                let prev_len = failed_pairs.len();
+                failed_pairs.retain(|k| pair_fail_counts.get(k).copied().unwrap_or(0) >= 2);
+                if failed_pairs.len() == prev_len {
+                    if !stuck_logged {
+                        send_log(format!(
+                            "[Engine] 找不到合法連線（剩餘 {} 格，已略過 {} 組無效配對），等待畫面變化…",
+                            remaining,
+                            failed_pairs.len()
+                        ));
+                        stuck_logged = true;
+                    }
+                }
                 sleep(Duration::from_millis(200));
             }
         }

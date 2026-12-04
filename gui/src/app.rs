@@ -14,11 +14,12 @@ use studio::calibrate::Roi;
 use studio::capture::{self, Monitor};
 use studio::imgproc::{resize, Image};
 use studio::workflow::{
-    analyze_board_with_grid_and_save, analyze_rough_roi_and_save, augment_board_and_save,
-    clear_modeling_data, delete_board_snapshot, load_board_snapshots, load_profile_for_editor,
-    make_board_id, reaim_profile_roi, rematch_saved_board, save_board_snapshot, save_editor_state,
-    select_roi_on_monitor, select_roi_on_monitor_with_grid, BoardEditorData, CellKind,
-    EditorTemplate, SavedBoard,
+    analyze_board_with_grid_and_save, analyze_manual_roi_and_save, analyze_rough_roi_and_save,
+    augment_board_and_save, clear_modeling_data, delete_board_snapshot, load_board_snapshots,
+    load_profile_for_editor, make_board_id, reaim_profile_roi, rematch_saved_board,
+    reslice_board_preserving_library, save_board_snapshot, save_editor_state,
+    select_roi_on_monitor, select_roi_on_monitor_interactive, select_roi_on_monitor_with_grid,
+    BoardEditorData, CellKind, EditorTemplate, SavedBoard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +78,9 @@ pub struct LianLianKanApp {
     pub assign_class_id: i64,
     pub edit_rows: usize,
     pub edit_cols: usize,
+    pub auto_align_roi: bool,
+    pub manual_grid_rows: usize,
+    pub manual_grid_cols: usize,
     pub pending_deleted_files: Vec<String>,
     pub confirm_clear_modeling: bool,
     pub studio_busy: bool,
@@ -126,6 +130,9 @@ impl LianLianKanApp {
             assign_class_id: 1,
             edit_rows: 0,
             edit_cols: 0,
+            auto_align_roi: true,
+            manual_grid_rows: 8,
+            manual_grid_cols: 12,
             pending_deleted_files: Vec::new(),
             confirm_clear_modeling: false,
             studio_busy: false,
@@ -251,10 +258,74 @@ impl LianLianKanApp {
         if idx >= self.saved_boards.len() {
             return;
         }
+        // Sync current edits to the board before removing so removed.cells has the latest IDs
+        self.sync_active_board_to_history();
         let removed = self.saved_boards.remove(idx);
         let _ = delete_board_snapshot(&self.profile_path, &removed.id);
         self.active_board_idx = None;
+
+        // If other saved boards remain, prune template classes that ONLY existed on the deleted
+        // board (so deleting a wrongly-modeled board also cleans up its garbage templates without
+        // touching any template used by the other valid boards).
+        let mut pruned_count = 0usize;
         if !self.saved_boards.is_empty() {
+            if let Some(data) = &mut self.editor_data {
+                let mut removed_ids: BTreeSet<i64> = BTreeSet::new();
+                for c in &removed.cells {
+                    if c.kind == CellKind::Matchable && c.id > 0 {
+                        removed_ids.insert(c.id);
+                        removed_ids.insert(data.root_of(c.id));
+                    }
+                }
+                let mut still_used: BTreeSet<i64> = BTreeSet::new();
+                for sb in &self.saved_boards {
+                    for c in &sb.cells {
+                        if c.kind == CellKind::Matchable && c.id > 0 {
+                            still_used.insert(c.id);
+                            still_used.insert(data.root_of(c.id));
+                        }
+                    }
+                }
+                let to_remove: BTreeSet<i64> = removed_ids
+                    .into_iter()
+                    .filter(|cid| !still_used.contains(cid))
+                    .collect();
+                if !to_remove.is_empty() {
+                    let mut pruned_ids: Vec<i64> = Vec::new();
+                    for t in &data.templates {
+                        let remove_this = to_remove.contains(&t.id)
+                            || t.merged_into.map(|m| to_remove.contains(&m)).unwrap_or(false);
+                        if remove_this {
+                            if !t.is_new && !t.file.is_empty() {
+                                self.pending_deleted_files.push(t.file.clone());
+                            }
+                            for af in &t.extra_adapted_files {
+                                self.pending_deleted_files.push(af.clone());
+                            }
+                            pruned_ids.push(t.id);
+                        }
+                    }
+                    let pruned_set: BTreeSet<i64> = pruned_ids.iter().copied().collect();
+                    data.templates.retain(|t| !pruned_set.contains(&t.id));
+                    for t in &mut data.templates {
+                        if let Some(m) = t.merged_into {
+                            if pruned_set.contains(&m) {
+                                t.merged_into = None;
+                            }
+                        }
+                    }
+                    for pid in &pruned_ids {
+                        self.template_textures.remove(pid);
+                        if self.highlight_class_id == Some(*pid) {
+                            self.highlight_class_id = None;
+                        }
+                    }
+                    pruned_count = pruned_ids.len();
+                    if pruned_count > 0 {
+                        self.dirty = true;
+                    }
+                }
+            }
             let next_idx = idx.min(self.saved_boards.len() - 1);
             self.select_saved_board(ctx, next_idx);
         } else {
@@ -266,7 +337,17 @@ impl LianLianKanApp {
                 data.board_image = None;
             }
         }
-        self.set_status(format!("已刪除盤面紀錄「{}」", removed.label), false);
+        if pruned_count > 0 {
+            self.set_status(
+                format!(
+                    "已刪除盤面紀錄「{}」，並自動移除 {} 個僅屬於該盤面的模板（請點「💾 儲存到專案」套用）",
+                    removed.label, pruned_count
+                ),
+                false,
+            );
+        } else {
+            self.set_status(format!("已刪除盤面紀錄「{}」", removed.label), false);
+        }
     }
 
     pub fn save_current_profile(&mut self) {
@@ -333,27 +414,65 @@ impl LianLianKanApp {
     }
 
     /// Re-slice and re-cluster the active board image using user-specified `(edit_rows, edit_cols)`.
+    /// Preserves the existing template library whenever other saved boards exist so templates from
+    /// previous boards are never wiped.
     pub fn reslice_active_board(&mut self, ctx: &egui::Context) {
         let rows = self.edit_rows.max(1);
         let cols = self.edit_cols.max(1);
-        let Some((board_img, roi)) = self
+        let Some((board_img, roi, augment_mode)) = self
             .editor_data
             .as_ref()
-            .and_then(|d| d.board_image.clone().map(|img| (img, d.roi)))
+            .and_then(|d| d.board_image.clone().map(|img| (img, d.roi, d.augment_mode)))
         else {
             self.set_status("目前沒有可重新切格的原始盤面影像。", true);
             return;
         };
 
-        match analyze_board_with_grid_and_save(
-            &board_img,
-            roi,
-            rows,
-            cols,
-            &self.profile_path,
-            &self.templates_dir,
-        ) {
-            Ok(data) => {
+        let preserve_existing = self.saved_boards.len() > 1 && self.profile_path.is_file();
+        let res = if preserve_existing {
+            reslice_board_preserving_library(
+                &board_img,
+                roi,
+                rows,
+                cols,
+                !augment_mode,
+                &self.profile_path,
+                &self.templates_dir,
+            )
+            .map(|(data, sum)| {
+                let msg = format!(
+                    "已依 {}×{} 重新切格並保留既有模板庫（沿用 {} 格，新增 {} 種物件，共 {} 個類別）",
+                    sum.rows,
+                    sum.cols,
+                    sum.known,
+                    sum.new_ids.len(),
+                    data.templates.len()
+                );
+                (data, msg)
+            })
+        } else {
+            analyze_board_with_grid_and_save(
+                &board_img,
+                roi,
+                rows,
+                cols,
+                &self.profile_path,
+                &self.templates_dir,
+            )
+            .map(|data| {
+                let msg = format!(
+                    "已依 {}×{} 重新切格並聚類（共 {} 個類別，已更新 {:?}）",
+                    data.rows,
+                    data.cols,
+                    data.templates.len(),
+                    self.profile_path
+                );
+                (data, msg)
+            })
+        };
+
+        match res {
+            Ok((data, msg)) => {
                 if let Some(idx) = self.active_board_idx {
                     if let Some(sb) = self.saved_boards.get_mut(idx) {
                         sb.rows = data.rows;
@@ -363,13 +482,6 @@ impl LianLianKanApp {
                         let _ = save_board_snapshot(&self.profile_path, sb);
                     }
                 }
-                let msg = format!(
-                    "已依 {}×{} 重新切格並聚類（共 {} 個類別，已更新 {:?}）",
-                    data.rows,
-                    data.cols,
-                    data.templates.len(),
-                    self.profile_path
-                );
                 self.load_editor_data(ctx, data);
                 self.dirty = false;
                 self.push_log(format!("[Studio] {msg}"));
@@ -391,25 +503,45 @@ impl LianLianKanApp {
         let profile_path = self.profile_path.clone();
         let templates_dir = self.templates_dir.clone();
         let has_existing = profile_path.is_file();
+        let auto_align = self.auto_align_roi;
+        let init_grid = (
+            self.manual_grid_rows.clamp(1, 40),
+            self.manual_grid_cols.clamp(1, 40),
+        );
         let (tx, rx) = mpsc::channel();
         self.studio_rx = Some(rx);
         self.studio_busy = true;
         self.should_restore_window = true;
-        self.set_status("正在開啟螢幕框選視窗…", false);
+        self.set_status(
+            if auto_align {
+                "正在開啟螢幕框選視窗…"
+            } else {
+                "精準框選模式：拖曳框選棋盤，W/S 調列、A/D 調欄、方向鍵微調，Enter 確認（將自動在 ±半格內輔助對齊）"
+            },
+            false,
+        );
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(260));
             let res = (|| -> anyhow::Result<Option<(BoardEditorData, String)>> {
-                let Some((screen, rough)) = select_roi_on_monitor(&mon, None)? else {
-                    return Ok(None);
+                let (screen, rough, manual_grid) = if auto_align {
+                    let Some((s, r)) = select_roi_on_monitor(&mon, None)? else {
+                        return Ok(None);
+                    };
+                    (s, r, None)
+                } else {
+                    let Some((s, r, g)) = select_roi_on_monitor_interactive(&mon, None, init_grid)?
+                    else {
+                        return Ok(None);
+                    };
+                    (s, r, Some(g))
                 };
                 if has_existing {
-                    // Existing profile: preserve all existing template IDs and past boards,
-                    // update ROI/grid to the new selection, and append any newly discovered tiles.
                     let (data, sum) = augment_board_and_save(
                         &screen,
                         rough,
                         Some((mon.x as i64, mon.y as i64)),
+                        manual_grid,
                         &profile_path,
                         &templates_dir,
                     )?;
@@ -422,13 +554,24 @@ impl LianLianKanApp {
                     );
                     Ok(Some((data, s)))
                 } else {
-                    let data = analyze_rough_roi_and_save(
-                        &screen,
-                        rough,
-                        (mon.x as i64, mon.y as i64),
-                        &profile_path,
-                        &templates_dir,
-                    )?;
+                    let data = match manual_grid {
+                        Some((mr, mc)) => analyze_manual_roi_and_save(
+                            &screen,
+                            rough,
+                            mr,
+                            mc,
+                            (mon.x as i64, mon.y as i64),
+                            &profile_path,
+                            &templates_dir,
+                        )?,
+                        None => analyze_rough_roi_and_save(
+                            &screen,
+                            rough,
+                            (mon.x as i64, mon.y as i64),
+                            &profile_path,
+                            &templates_dir,
+                        )?,
+                    };
                     let s = format!(
                         "建模完成：{}×{}，共 {} 個類別（已寫入 {:?}）",
                         data.rows,
@@ -465,20 +608,47 @@ impl LianLianKanApp {
 
         let profile_path = self.profile_path.clone();
         let templates_dir = self.templates_dir.clone();
+        let auto_align = self.auto_align_roi;
+        let init_grid = (
+            self.manual_grid_rows.clamp(1, 40),
+            self.manual_grid_cols.clamp(1, 40),
+        );
         let (tx, rx) = mpsc::channel();
         self.studio_rx = Some(rx);
         self.studio_busy = true;
         self.should_restore_window = true;
-        self.set_status("正在開啟追加物件框選視窗…", false);
+        self.set_status(
+            if auto_align {
+                "正在開啟追加物件框選視窗…"
+            } else {
+                "精準追加模式：拖曳框選棋盤，W/S 調列、A/D 調欄、方向鍵微調，Enter 確認（±半格輔助對齊）"
+            },
+            false,
+        );
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(260));
             let res = (|| -> anyhow::Result<Option<(BoardEditorData, studio::augment::Summary)>> {
-                let Some((img, rough)) = select_roi_on_monitor(&mon, None)? else {
-                    return Ok(None);
+                let (img, rough, manual_grid) = if auto_align {
+                    let Some((s, r)) = select_roi_on_monitor(&mon, None)? else {
+                        return Ok(None);
+                    };
+                    (s, r, None)
+                } else {
+                    let Some((s, r, g)) = select_roi_on_monitor_interactive(&mon, None, init_grid)?
+                    else {
+                        return Ok(None);
+                    };
+                    (s, r, Some(g))
                 };
-                let out =
-                    augment_board_and_save(&img, rough, None, &profile_path, &templates_dir)?;
+                let out = augment_board_and_save(
+                    &img,
+                    rough,
+                    None,
+                    manual_grid,
+                    &profile_path,
+                    &templates_dir,
+                )?;
                 Ok(Some(out))
             })();
             let msg = match res {
@@ -645,6 +815,15 @@ impl LianLianKanApp {
 
     pub fn apply_selected_cells_kind(&mut self, kind: CellKind, id: i64) {
         let Some(data) = &mut self.editor_data else { return };
+        let mut affected_ids: BTreeSet<i64> = BTreeSet::new();
+        for &(r, c) in &self.selected_cells {
+            if let Some(cell) = data.cells.get(r * data.cols + c) {
+                if cell.kind == CellKind::Matchable && cell.id > 0 {
+                    affected_ids.insert(cell.id);
+                    affected_ids.insert(data.root_of(cell.id));
+                }
+            }
+        }
         for &(r, c) in &self.selected_cells {
             if let Some(cell) = data.cells.get_mut(r * data.cols + c) {
                 cell.kind = kind;
@@ -652,7 +831,76 @@ impl LianLianKanApp {
                 cell.edited = cell.kind != cell.orig_kind || cell.id != cell.orig_id;
             }
         }
+
+        // Automatically prune any affected matchable class that now has 0 cells across all boards
+        let mut pruned_ids: Vec<i64> = Vec::new();
+        if !affected_ids.is_empty() {
+            let mut still_used: BTreeSet<i64> = BTreeSet::new();
+            for c in &data.cells {
+                if c.kind == CellKind::Matchable && c.id > 0 {
+                    still_used.insert(c.id);
+                    still_used.insert(data.root_of(c.id));
+                }
+            }
+            for (idx, sb) in self.saved_boards.iter().enumerate() {
+                if self.active_board_idx == Some(idx) {
+                    continue;
+                }
+                for c in &sb.cells {
+                    if c.kind == CellKind::Matchable && c.id > 0 {
+                        still_used.insert(c.id);
+                        still_used.insert(data.root_of(c.id));
+                    }
+                }
+            }
+
+            let to_remove: BTreeSet<i64> = affected_ids
+                .into_iter()
+                .filter(|cid| !still_used.contains(cid))
+                .collect();
+
+            if !to_remove.is_empty() {
+                for t in &data.templates {
+                    let remove_this = to_remove.contains(&t.id)
+                        || t.merged_into.map(|m| to_remove.contains(&m)).unwrap_or(false);
+                    if remove_this {
+                        if !t.is_new && !t.file.is_empty() {
+                            self.pending_deleted_files.push(t.file.clone());
+                        }
+                        for af in &t.extra_adapted_files {
+                            self.pending_deleted_files.push(af.clone());
+                        }
+                        pruned_ids.push(t.id);
+                    }
+                }
+                let pruned_set: BTreeSet<i64> = pruned_ids.iter().copied().collect();
+                data.templates.retain(|t| !pruned_set.contains(&t.id));
+                for t in &mut data.templates {
+                    if let Some(m) = t.merged_into {
+                        if pruned_set.contains(&m) {
+                            t.merged_into = None;
+                        }
+                    }
+                }
+                for pid in &pruned_ids {
+                    self.template_textures.remove(pid);
+                    if self.highlight_class_id == Some(*pid) {
+                        self.highlight_class_id = None;
+                    }
+                }
+            }
+        }
+
         self.dirty = true;
+        if !pruned_ids.is_empty() {
+            self.set_status(
+                format!(
+                    "已更新選取格子，並自動從類別模板庫移除 {} 個已無對應格子的類別（請點上方「💾 儲存到專案」）",
+                    pruned_ids.len()
+                ),
+                false,
+            );
+        }
     }
 
     pub fn revert_selected_cells(&mut self) {
